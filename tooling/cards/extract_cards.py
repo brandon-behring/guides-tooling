@@ -737,6 +737,105 @@ def _textcite_short(m: re.Match) -> str:
     return (' ' + ' and '.join(names)) if names else ''
 
 
+# ── Cross-references ────────────────────────────────────────────────────────
+# A card has no numbered targets, so a reference becomes a neutral noun phrase
+# ("Module 3", "the Module 8 equation") and never the raw label text. Labels carry
+# the module number (``ch:M3``, ``sec:m3-groups``); without one the phrase is generic.
+_XREF_CMD = r'\\(?:[Cc]ref|autoref|eqref|nameref|pageref|ref)\*?\{([^{}]*)\}'
+_XREF_LEAD = r'(?:(?:(?<![A-Za-z])(?:[Cc]h(?:apter|\.)?|[Mm]odule|[Ss]ec(?:tion|\.)?|[Ff]ig(?:ure|\.)?|[Tt]able|[Aa]ppendix|[Ee]q(?:uation|\.)?|[Aa]lgorithm)s?\s+|\\S\s*|§\s*))?'
+_XREF_ONE = _XREF_LEAD + _XREF_CMD
+_XREF_SEQ_RE = re.compile(
+    rf'{_XREF_ONE}(?:\s*(?:--|–|/|,?\s+and|,?\s+to|,)\s*{_XREF_ONE})*'
+)
+_XREF_PAREN_RE = re.compile(
+    rf'\s*[(\[](?:(?:see(?:\s+also)?|cf\.?|from|in|via|per|recall)\s+)?{_XREF_SEQ_RE.pattern}\s*[)\]]', re.IGNORECASE
+)
+_XREF_KIND = {
+    'eq': 'equation', 'fig': 'figure', 'tab': 'table', 'tbl': 'table', 'alg': 'algorithm', 'def': 'definition',
+    'prop': 'proposition', 'thm': 'theorem', 'lem': 'lemma', 'cor': 'corollary', 'lst': 'listing',
+}
+
+
+def _xref_phrase(label: str) -> str:
+    prefix, _, name = label.strip().partition(':')
+    num = re.match(r'(?:tf-)?[Mm]0*(\d+)(?![A-Za-z0-9])', name)
+    prefix = prefix.lower()
+    if prefix in _XREF_KIND:
+        kind = _XREF_KIND[prefix]
+        return f"the Module {num.group(1)} {kind}" if num else f"the {kind}"
+    if prefix.startswith('app'):
+        return "the appendix"
+    if num:
+        return f"Module {num.group(1)}"
+    return "the chapter" if prefix in ('ch', 'chap', 'sec', 'subsec', 'part') else "the guide"
+
+
+# Words after which a reference is the object of the phrase; anywhere else an
+# ``\eqref`` is a bare "(5.3)" apposition and is dropped.
+_XREF_GOVERNOR_RE = re.compile(
+    r'(?:\b(?:from|in|into|of|by|to|via|with|see|use|using|apply|applying|per|and|or|substituting|plug|recall|under'
+    r'|equations?|eqs?\.?)|^|[.!?:]\s*|\n\s*)\s*$', re.IGNORECASE
+)
+
+
+def _expand_xref_seq(m: re.Match) -> str:
+    src, before = m.group(0), m.string[:m.start()]
+    if src.lstrip().startswith('\\eqref') and not _XREF_GOVERNOR_RE.search(before[-40:]):
+        return ''
+    labels = [lab for group in re.findall(_XREF_CMD, src) for lab in group.split(',')]
+    phrases = list(dict.fromkeys(_xref_phrase(lab) for lab in labels if lab.strip()))
+    if not phrases:
+        return ''
+    if re.search(r'\b[Tt]he\s+$', before) and phrases[0].startswith('the '):
+        phrases[0] = phrases[0][4:]
+    out = phrases[0] if len(phrases) == 1 else ', '.join(phrases[:-1]) + ' and ' + phrases[-1]
+    if re.search(r'(?:^|[.!?]\s+|\n\s*(?:-\s+)?)$', before):
+        out = out[0].upper() + out[1:]
+    return out
+
+
+def _expand_substeps(text: str) -> str:
+    """``\\substep{label}{content}`` → ``**Step N: label**`` + content, with matched braces."""
+    out, pos, n = [], 0, 0
+    for m in re.finditer(r'\\substep\s*\{', text):
+        if m.start() < pos:
+            continue
+        label = _extract_balanced_braces(text, m.end() - 1)
+        body = _extract_balanced_braces(text, label[1] + 1) if label else None
+        if body is None:
+            continue
+        n += 1
+        out += [text[pos:m.start()], f"\n**Step {n}: {text[label[0]:label[1]]}**\n{text[body[0]:body[1]]}\n"]
+        pos = body[1] + 1
+    return ''.join(out) + text[pos:]
+
+
+_FORMAT_CMD_RE = re.compile(r'\\(textbf|textit|emph|texttt|underline|textsc|textrm)\{')
+
+
+def _unwrap_formatting(text: str, unwrap_texttt) -> str:
+    """Replace ``\\textbf{…}`` and friends by their content, innermost first, matching braces.
+
+    Matching braces (rather than ``[^{}]*``) is what keeps ``\\textbf{a {b} c}`` from
+    leaving a stray ``}`` behind.
+    """
+    for m in reversed(list(_FORMAT_CMD_RE.finditer(text))):
+        span = _extract_balanced_braces(text, m.end() - 1)
+        if span is None:
+            continue
+        content = text[span[0]:span[1]]
+        if m.group(1) == 'texttt':
+            content = unwrap_texttt(content)
+        text = text[:m.start()] + content + text[span[1] + 1:]
+    return text
+
+
+# Spaces before punctuation are residue of stripped citations and footnotes, but a
+# space before ``.env`` or ``:param`` is a word break: only close up when the
+# punctuation ends a word.
+_PUNCT_END = r'(?=[\s)\]}"\'”’*—–.,;:!?]|$)'
+
+
 def clean_latex(text: str) -> str:
     """Clean LaTeX artifacts from text for card display."""
     # Handle tikzpicture environments first (render to embedded images)
@@ -745,12 +844,12 @@ def clean_latex(text: str) -> str:
 
     # CRITICAL: Protect escaped \% BEFORE removing comments
     # This prevents "95\% confidence" from being truncated to "95"
-    text = text.replace(r'\%', '\x00PERCENT\x00')
+    text = text.replace(r'\%', '\x01PERCENT\x02')
 
     # Remove comments (unescaped % to end of line)
     text = re.sub(r'%.*$', '', text, flags=re.MULTILINE)
 
-    # NB: \% stays protected as the \x00PERCENT\x00 sentinel THROUGH math-region
+    # NB: \% stays protected as the \x01PERCENT\x02 sentinel THROUGH math-region
     # protection below; it is restored context-aware near the end of this function
     # (bare ``%`` in prose, ``\%`` inside math) so a percentage written inside
     # ``$...$`` is not flattened into a MathJax line comment.
@@ -765,34 +864,31 @@ def clean_latex(text: str) -> str:
     #   \textbackslash    -> intended to render as a literal backslash `\` in
     #                        running text (e.g. "\n" escape in prompt templates).
     #   \# \_             -> symmetrical to \& for `#` and `_`.
-    # Null-byte sentinels are guaranteed not to appear in user content.
+    # Control-byte sentinels are guaranteed not to appear in user content. The opener and
+    # closer differ, so adjacent sentinels (``\_HASH\_``) cannot pair up with each other.
     # Restoration runs after the full pipeline, just before the final strip.
     # Order matters: \textbackslash first (so its \ cannot be eaten by other
     # escape patches), then the punctuation escapes.
     # LaTeX command-name tokenization swallows one space after the command,
     # so `\textbackslash n` renders as `\n` (not `\ n`). Consume the optional
     # trailing `{}` or a single whitespace char to match LaTeX's behavior.
-    text = re.sub(r'\\textbackslash(?:\{\}|[ \t])?', '\x00BACKSLASH\x00', text)
-    text = text.replace(r'\&', '\x00AMP\x00')
-    text = text.replace(r'\#', '\x00HASH\x00')
-    text = text.replace(r'\_', '\x00USCORE\x00')
-    text = text.replace(r'\{', '\x00LBRACE\x00')
-    text = text.replace(r'\}', '\x00RBRACE\x00')
+    text = re.sub(r'\\textbackslash(?:\{\}|[ \t])?', '\x01BACKSLASH\x02', text)
+    text = text.replace(r'\&', '\x01AMP\x02')
+    text = text.replace(r'\#', '\x01HASH\x02')
+    text = text.replace(r'\_', '\x01USCORE\x02')
+    text = text.replace(r'\{', '\x01LBRACE\x02')
+    text = text.replace(r'\}', '\x01RBRACE\x02')
     # Protect escaped currency \$ BEFORE math-region protection (below) so it
     # cannot participate in $...$ / $$...$$ delimiter matching. The book idiom
     # ``\$$48$K`` (literal \$, then $48$ math, then K) otherwise forms a stray
     # ``$$`` digraph that mis-pairs the display/inline passes and leaks a
     # ``__MATH_REGION__`` placeholder. Restored context-aware near the end (bare
     # ``$`` in prose, ``\$`` inside math).
-    text = text.replace(r'\$', '\x00DOLLAR\x00')
+    text = text.replace(r'\$', '\x01DOLLAR\x02')
 
     # Sub-goal labels: \substep{label}{content} → **Step N: label**\ncontent
     # Must happen before general brace stripping
-    step_counter = [0]
-    def _replace_substep(m: re.Match) -> str:
-        step_counter[0] += 1
-        return f"\n**Step {step_counter[0]}: {m.group(1)}**\n{m.group(2)}\n"
-    text = re.sub(r'\\substep\{([^}]+)\}\{([^}]+)\}', _replace_substep, text)
+    text = _expand_substeps(text)
 
     # ════════════════════════════════════════════════════════════════════════
     # MATH PRESERVATION PIPELINE  (Stages A → B → C)
@@ -877,6 +973,20 @@ def clean_latex(text: str) -> str:
         _preserve_math, text, flags=re.DOTALL
     )
 
+    # Thousands separator, before any command is unwrapped: ``\textbf{5{,}760}``
+    # would otherwise lose its closing brace's partner. (Math keeps its ``{,}``.)
+    text = text.replace('{,}', ',')
+
+    # Cross-references (before ``~``/dash rewriting so ranges and ties are visible).
+    text = re.sub(r'~(?=\\(?:[Cc]ref|autoref|eqref|nameref|pageref|ref|S)\b)', ' ', text)
+    text = re.sub(r'\\hyperref\[[^\]]*\]\{([^{}]*)\}', r'\1', text)
+    text = _XREF_PAREN_RE.sub('', text)
+    text = _XREF_SEQ_RE.sub(_expand_xref_seq, text)
+
+    # Text symbols that the generic command strip would delete.
+    text = re.sub(r'\\(?:ldots|dots|textellipsis)\b(?:\{\})?', '…', text)
+    text = re.sub(r'\\S(?![A-Za-z])(?:\{\})?[ ~]?', '§', text)
+
     # Common LaTeX artifacts
     text = text.replace('``', '"').replace("''", '"')
     text = re.sub(r'---', '—', text)
@@ -890,7 +1000,7 @@ def clean_latex(text: str) -> str:
     text = re.sub(r'\\[ ,;\t\n]', ' ', text)
     text = re.sub(r'\\!', '', text)
 
-    # (escaped currency ``\$`` was already protected as the \x00DOLLAR\x00
+    # (escaped currency ``\$`` was already protected as the \x01DOLLAR\x02
     # sentinel above, BEFORE math-region protection — see the escape block.)
 
     # Math commands - convert before handling dollar signs
@@ -967,84 +1077,26 @@ def clean_latex(text: str) -> str:
     text = re.sub(r'\\lambda\b', 'λ', text)
     text = re.sub(r'\\pi\b', 'π', text)
 
-    # === \cref / \Cref → human-readable cross-references ===
-    # ``\cref{def:tf-softmax}`` → ``(Definition: softmax)``. The label prefix
-    # (``def``, ``prop``, ``thm``, …) maps to an English word; the rest of
-    # the label becomes the target name with ``tf-`` prefix stripped and
-    # hyphens converted to spaces. Falls back to bare label if unrecognized.
-    _label_prefix = {
-        'def': 'Definition', 'prop': 'Proposition', 'thm': 'Theorem',
-        'eq': 'Equation', 'fig': 'Figure', 'sec': 'Section',
-        'ch': 'Chapter', 'lem': 'Lemma', 'cor': 'Corollary',
-        'alg': 'Algorithm', 'proof': 'Proof', 'tab': 'Table',
-    }
-
-    def _expand_cref(match: re.Match) -> str:
-        label = match.group(1)
-        if ':' in label:
-            prefix, name = label.split(':', 1)
-            readable = name.replace('tf-', '').replace('-', ' ')
-            return f"{_label_prefix.get(prefix, prefix)} {readable}"
-        return label
-
-    text = re.sub(r'\\[Cc]ref\{([^}]+)\}', _expand_cref, text)
-
-    # === \eqref / \ref → human-readable equation cross-references ===
-    # ``\eqref{eq:ppo-clip}`` → ``(Eq. ppo-clip)``. The ``eq:`` prefix is
-    # stripped since the whole cross-reference is to an equation by
-    # construction. Falls back to the bare label if no ``eq:`` prefix.
-    def _expand_eqref(match: re.Match) -> str:
-        label = match.group(1)
-        if label.startswith('eq:'):
-            return f"(Eq. {label[3:]})"
-        return f"(Eq. {label})"
-
-    text = re.sub(r'\\eqref\{([^}]+)\}', _expand_eqref, text)
-    # Bare \ref{...} to equation labels: convert to (Eq. name) as well.
-    # Non-eq refs (e.g. \ref{sec:foo}) become plain (name) — less ambiguous
-    # than dropping to empty string like the old behavior.
-    def _expand_ref(match: re.Match) -> str:
-        label = match.group(1)
-        if ':' in label:
-            prefix, name = label.split(':', 1)
-            readable = {'eq': 'Eq.', 'sec': '§', 'fig': 'Fig.',
-                        'ch': 'Ch.', 'tbl': 'Tbl.', 'tab': 'Tbl.',
-                        'alg': 'Alg.', 'thm': 'Thm.', 'lem': 'Lem.',
-                        'prop': 'Prop.', 'def': 'Def.', 'cor': 'Cor.'
-                        }.get(prefix, prefix)
-            return f"({readable} {name})"
-        return f"({label})"
-
-    text = re.sub(r'\\ref\{([^}]+)\}', _expand_ref, text)
-
     # Handle simple inline math (just remove dollar signs for simple expressions)
     text = re.sub(r'\$([^$\\]+)\$', r'\1', text)
     # Remove remaining dollar signs from math mode
     text = re.sub(r'\$', '', text)
 
-    # (currency \x00DOLLAR\x00 is restored context-aware near the end, together
-    # with the \x00PERCENT\x00 sentinel.)
+    # (currency \x01DOLLAR\x02 is restored context-aware near the end, together
+    # with the \x01PERCENT\x02 sentinel.)
 
-    def _texttt_replace(match: "re.Match[str]") -> str:
+    def _texttt_replace(content: str) -> str:
         """Preserve \\texttt{} content as inline code when it contains characters
         that genanki will HTML-escape (``<``, ``>``, ``|``, ``&``). Otherwise
         unwrap to plain text."""
-        content = match.group(1)
         if any(c in content for c in "<>|&"):
             # Wrap in backticks so genanki renders it inside <code>...</code>,
             # which preserves the characters literally rather than escaping them.
             return f"`{content}`"
         return content
 
-    # Remove formatting commands (keep content) - multiple passes for nested
-    for _ in range(3):  # Handle nested formatting
-        text = re.sub(r'\\textbf\{([^{}]*)\}', r'\1', text)
-        text = re.sub(r'\\textit\{([^{}]*)\}', r'\1', text)
-        text = re.sub(r'\\emph\{([^{}]*)\}', r'\1', text)
-        text = re.sub(r'\\texttt\{([^{}]*)\}', _texttt_replace, text)
-        text = re.sub(r'\\underline\{([^{}]*)\}', r'\1', text)
-        text = re.sub(r'\\textsc\{([^{}]*)\}', r'\1', text)
-        text = re.sub(r'\\textrm\{([^{}]*)\}', r'\1', text)
+    # Remove formatting commands (keep content)
+    text = _unwrap_formatting(text, _texttt_replace)
 
     # Clean up unclosed/orphan LaTeX commands
     text = re.sub(r'\\textbf\{', '', text)
@@ -1058,6 +1110,8 @@ def clean_latex(text: str) -> str:
     text = re.sub(r'\\end\{itemize\}', '', text)
     text = re.sub(r'\\begin\{enumerate\}(?:\[[^\]]*\])?', '', text)
     text = re.sub(r'\\end\{enumerate\}', '', text)
+    # ``\item[Label]`` first: the plain ``\item`` rewrite would strand the bracket.
+    text = re.sub(r'\\item\s*\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\s*', r'\n- **\1** ', text)
     text = re.sub(r'\\item\s*', '\n- ', text)
 
     # ``\verb<delim>content<delim>`` — LaTeX inline-verbatim. The delimiter is
@@ -1111,14 +1165,12 @@ def clean_latex(text: str) -> str:
     # Description lists - convert [term:] description to **term:** description
     text = re.sub(r'\\begin\{description\}(?:\[[^\]]*\])?', '', text)
     text = re.sub(r'\\end\{description\}', '', text)
-    # Handle \item[Label] Description format
-    text = re.sub(r'\\item\[([^\]]+)\]\s*', r'\n**\1** ', text)
     # Handle - [Label:] Description format (alternative syntax)
     text = re.sub(r'-\s*\[([^\]]+):\]\s*', r'\n**\1:** ', text)
 
     # Remove other common LaTeX commands
     text = re.sub(r'\\label\{[^}]*\}', '', text)
-    # \ref{} is handled earlier by _expand_ref; no-op here
+    # \ref{} and friends were expanded earlier (_expand_xref_seq)
     # Citations. \textcite is part of the sentence ("proposed by \textcite{x}"),
     # so render an author+year key as "Surname (Year)"; other keys are dropped.
     # Every other variant (\cite, \parencite, \autocite, \footcite, optional
@@ -1251,9 +1303,9 @@ def clean_latex(text: str) -> str:
 
     # Clean up artifacts left when citations / footnotes were stripped:
     # leading whitespace before terminal punctuation (e.g., ``task .`` → ``task.``)
-    text = re.sub(r' +([.,;:!?])', r'\1', text)
+    text = re.sub(r' +([.,;:!?])' + _PUNCT_END, r'\1', text)
     # Period stranded on its own line after a stripped citation
-    text = re.sub(r'\n\s*([.,;:!?])', r'\1', text)
+    text = re.sub(r'\n\s*([.,;:!?])' + _PUNCT_END, r'\1', text)
 
     # Escape bare < / > that originate from math subscripts (e.g. ``x_{<t}``).
     # Anki renders card bodies as HTML, so ``<t}`` is misparsed as an opening
@@ -1270,7 +1322,7 @@ def clean_latex(text: str) -> str:
         text = text.replace(f'__CODE_BLOCK_{i}__', region)
 
     # === RESTORE ESCAPED %/$ : bare in prose, escaped (``\%`` / ``\$``) in math ===
-    # The \x00PERCENT\x00 / \x00DOLLAR\x00 sentinels protected ``\%`` / ``\$`` through
+    # The \x01PERCENT\x02 / \x01DOLLAR\x02 sentinels protected ``\%`` / ``\$`` through
     # the whole pipeline (including math-region capture). HTML prose wants a literal
     # ``%`` / ``$``; MathJax wants ``\%`` / ``\$`` (a bare ``%`` is a comment, a bare
     # ``$`` a delimiter). The main text still hides math behind __MATH_REGION__
@@ -1279,23 +1331,28 @@ def clean_latex(text: str) -> str:
     # Currency stays escaped (\$) in the YAML: the deck converter pairs bare $ as
     # math delimiters, so a bare currency $ turned prose into math on the card.
     # convert_latex_to_anki renders an escaped \$ outside math as a literal $.
-    text = text.replace('\x00PERCENT\x00', '%').replace('\x00DOLLAR\x00', r'\$')
+    text = text.replace('\x01PERCENT\x02', '%').replace('\x01DOLLAR\x02', r'\$')
 
     # === RESTORE PROTECTED MATH REGIONS ===
     # Math stays as ``$...$`` / ``$$...$$`` / ``\[...\]`` in the YAML so
     # yaml_to_apkg.py can apply its MathJax delimiter conversion at export.
     for i, region in enumerate(_math_regions):
-        region = region.replace('\x00PERCENT\x00', r'\%').replace('\x00DOLLAR\x00', r'\$')
+        # Escapes stay escaped in math: a bare ``{`` is an invisible group, a bare
+        # ``_`` a subscript, ``&`` a column break and ``#`` an error. (The deck
+        # converter de-escapes the arguments of \text and \texttt.)
+        for sentinel, escape in (('PERCENT', r'\%'), ('DOLLAR', r'\$'), ('LBRACE', r'\{'), ('RBRACE', r'\}'),
+                                 ('USCORE', r'\_'), ('HASH', r'\#'), ('AMP', r'\&')):
+            region = region.replace(f'\x01{sentinel}\x02', escape)
         text = text.replace(f'__MATH_REGION_{i}__', region)
 
     # === RESTORE LATEX-LITERAL ESCAPE SENTINELS ===
     # Paired with the protection block near the top of this function.
-    text = text.replace('\x00BACKSLASH\x00', '\\')
-    text = text.replace('\x00AMP\x00', '&')
-    text = text.replace('\x00HASH\x00', '#')
-    text = text.replace('\x00USCORE\x00', '_')
-    text = text.replace('\x00LBRACE\x00', '{')
-    text = text.replace('\x00RBRACE\x00', '}')
+    text = text.replace('\x01BACKSLASH\x02', '\\')
+    text = text.replace('\x01AMP\x02', '&')
+    text = text.replace('\x01HASH\x02', '#')
+    text = text.replace('\x01USCORE\x02', '_')
+    text = text.replace('\x01LBRACE\x02', '{')
+    text = text.replace('\x01RBRACE\x02', '}')
 
     text = text.strip()
 
@@ -1410,6 +1467,28 @@ def extract_redflags(content: str, source_file: str, volume: str, chapter: str, 
     return cards
 
 
+DIFFICULTY_SYNONYMS = {
+    'foundation': 'foundation', 'easy': 'foundation', 'basic': 'foundation',
+    'standard': 'standard', 'moderate': 'standard', 'medium': 'standard', 'intermediate': 'standard', 'core': 'standard',
+    'stretch': 'stretch', 'hard': 'stretch', 'advanced': 'stretch', 'challenge': 'stretch',
+}
+PROBLEM_KINDS = frozenset({'applied', 'conceptual', 'design'})  # what a problem asks for, not how hard it is
+_difficulty_warnings: list[str] = []
+
+
+def parse_difficulty(raw: str | None, where: str) -> tuple[str | None, str | None]:
+    """``(difficulty, kind)`` for a problem's third bracket; an unknown value warns (gt#37)."""
+    value = (raw or "").strip().lower()
+    if not value:
+        return None, None
+    if value in PROBLEM_KINDS:
+        return None, value
+    if value not in DIFFICULTY_SYNONYMS:
+        _difficulty_warnings.append(f"{where}: unknown difficulty {raw.strip()!r}, dropped")
+        return None, None
+    return DIFFICULTY_SYNONYMS[value], None
+
+
 def extract_problems(content: str, source_file: str, volume: str, chapter: str, seen_ids: set) -> list[dict[str, Any]]:
     r"""Extract problems with their solutions.
 
@@ -1441,10 +1520,8 @@ def extract_problems(content: str, source_file: str, volume: str, chapter: str, 
         else:
             # One bracket: [LOS] - first is LOS
             los_id = match.group(1) or ""
-        # Third bracket is difficulty (foundation|standard|stretch)
-        difficulty = (match.group(3) or "").strip().lower() or None
-        if difficulty and difficulty not in ("foundation", "standard", "stretch"):
-            difficulty = None  # Ignore invalid values
+        # Third bracket is difficulty (foundation|standard|stretch, or a synonym)
+        difficulty, kind = parse_difficulty(match.group(3), f"{source_file}, problem {los_id or '(no LOS)'}")
         # Fourth bracket is scaffolding level (full|partial|none) for WFP tracking
         scaffolding = (match.group(4) or "").strip().lower() or None
         if scaffolding and scaffolding not in ("full", "partial", "none"):
@@ -1506,6 +1583,8 @@ def extract_problems(content: str, source_file: str, volume: str, chapter: str, 
         if difficulty:
             card['difficulty'] = difficulty
             tags.append(f'difficulty:{difficulty}')
+        if kind:
+            tags.append(f'kind:{kind}')
         if scaffolding:
             card['scaffolding_level'] = scaffolding
             tags.append(f'scaffolding:{scaffolding}')
@@ -3182,6 +3261,12 @@ def _parse_item_list(body: str) -> tuple[list[str], list[str | None]]:
     return items, los_brackets
 
 
+# The right-aligned LOS tag that ends a checkpoint question: ``\hfill\textit{(TA-1.1, TA-1.2)}``.
+_CHECKPOINT_LOS_TAG_RE = re.compile(
+    r'\s*\\hfill\s*\\textit\{\s*\(?\s*[A-Z0-9]+-[\d.]+(?:\s*[,/;]\s*[A-Z0-9]+-[\d.]+)*\s*\)?\s*\}'
+)
+
+
 def extract_checkpoints(content: str, source_file: str, volume: str, chapter: str, seen_ids: set) -> list[dict[str, Any]]:
     r"""Extract checkpoint/self-check questions from tcolorbox environments.
 
@@ -3235,7 +3320,7 @@ def extract_checkpoints(content: str, source_file: str, volume: str, chapter: st
         for i, item_text in enumerate(question_items, 1):
             item_text = item_text.strip()
             question_raw, inline_answer = _strip_trailing_checkpointanswer(item_text)
-            question = clean_latex(question_raw.strip())
+            question = clean_latex(_CHECKPOINT_LOS_TAG_RE.sub('', question_raw).strip())
             if not question or len(question) < 10:
                 continue
 
@@ -3263,7 +3348,7 @@ def extract_checkpoints(content: str, source_file: str, volume: str, chapter: st
                     if los_match:
                         los_id = los_match.group(1)
             if not los_id:
-                hfill_match = re.search(r'\\hfill\\textit\{[^}]*?([A-Z0-9]+-[\d.]+)', item_text)
+                hfill_match = re.search(r'\\hfill\s*\\textit\{[^}]*?([A-Z0-9]+-[\d.]+)', item_text)
                 if hfill_match:
                     los_id = hfill_match.group(1)
 
@@ -3796,6 +3881,12 @@ def main():
             print(f"  {warning}", file=sys.stderr)
         if len(_id_collision_warnings) > 10:
             print(f"  ... and {len(_id_collision_warnings) - 10} more", file=sys.stderr)
+
+    if _difficulty_warnings:
+        has_warnings = True
+        print(f"\n⚠️  Unknown problem difficulty ({len(_difficulty_warnings)}):", file=sys.stderr)
+        for warning in _difficulty_warnings[:10]:
+            print(f"  {warning}", file=sys.stderr)
 
     if _generic_front_warnings:
         has_warnings = True

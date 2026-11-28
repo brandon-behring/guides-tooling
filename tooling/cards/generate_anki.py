@@ -961,6 +961,10 @@ def convert_latex_to_anki(text: str) -> str:
         flags=re.DOTALL
     )
 
+    # Text symbols that the generic command strip would delete
+    text = re.sub(r'\\(?:ldots|dots|textellipsis)\b(?:\{\})?', '…', text)
+    text = re.sub(r'\\S(?![A-Za-z])(?:\{\})?[ ~]?', '§', text)
+
     # Now safe to remove remaining LaTeX commands outside math/code
     text = re.sub(r'\\[a-zA-Z]+\s*', '', text)
 
