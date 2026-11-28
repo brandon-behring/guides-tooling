@@ -14,7 +14,7 @@ parameter linking the card to a learning outcome.
 
 | Type | Extracted from | LOS-linked? | Purpose |
 |------|---------------|-------------|---------|
-| `term` | `\term[LOS]{name}{definition}` | optional | Inline glossary definitions |
+| `term` | `\term[LOS]{name}{definition}` | optional | Inline glossary definitions; a glossary-appendix term that a module also defines makes no card of its own |
 | `keyconcept` | `\begin{keyconcept}[Title][LOS]...\end{keyconcept}` | optional | Core-insight boxes |
 | `checkpoint` | Chapter-end checkpoint questions (author-defined pattern) | yes | Low-stakes recall checkpoints |
 | `problem` | `\begin{problem}[Title][LOS][Difficulty][Scaffolding]...\end{problem}` + solution | required | Exercises with worked solutions |

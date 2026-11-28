@@ -26,6 +26,7 @@ import argparse
 import hashlib
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -3350,6 +3351,50 @@ def extract_matchings(content: str, source_file: str, volume: str, chapter: str,
     return cards
 
 
+def _term_key(front: str) -> str:
+    """Normal form of a term card's front: "Define: Fine-tuning" and "Define: fine tuning" match."""
+    term = clean_latex(re.sub(r'^Define:\s*', '', front)).lower()
+    return re.sub(r'[\s\-\u2010-\u2015_]+', ' ', re.sub(r'["\'“”‘’`*]', '', term)).strip(' .')
+
+
+def drop_glossary_duplicates(results: list[dict[str, Any]]) -> tuple[int, int]:
+    """Drop glossary term cards whose term also has a module term card.
+
+    Both cards ask "Define: X", so the learner would review the same front twice,
+    often with two wordings of the answer. The module card wins: it carries the
+    LOS context. One exception: a module back shared by several terms is a
+    placeholder ("A core concept ... as described in this chapter."), so it does
+    not displace a real definition. Returns ``(dropped, dropped with a different back)``.
+    """
+    def is_glossary(card: dict[str, Any]) -> bool:
+        return 'glossary' in Path(card['source']).stem.lower()
+
+    def body(card: dict[str, Any]) -> str:
+        return re.sub(r'\W+', '', card['back']).lower()
+
+    module_backs: dict[str, set[str]] = {}
+    for result in results:
+        for card in result['cards']:
+            if card['type'] == 'term' and not is_glossary(card):
+                module_backs.setdefault(_term_key(card['front']), set()).add(body(card))
+    terms_per_back = Counter(back for backs in module_backs.values() for back in backs)
+    module_backs = {term: real for term, backs in module_backs.items()
+                    if (real := {back for back in backs if terms_per_back[back] == 1})}
+
+    dropped = differing = 0
+    for result in results:
+        kept = []
+        for card in result['cards']:
+            backs = module_backs.get(_term_key(card['front'])) if card['type'] == 'term' and is_glossary(card) else None
+            if backs is None:
+                kept.append(card)
+                continue
+            dropped += 1
+            differing += body(card) not in backs
+        result['cards'] = kept
+    return dropped, differing
+
+
 def deduplicate_cards(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Remove duplicate cards within a volume (keep first occurrence)."""
     seen_ids = set()
@@ -3570,7 +3615,7 @@ def main():
     if args.verbose and _guide_slug_default:
         print(f"Guide slug: {_guide_slug_default}")
 
-    all_cards = []
+    results: list[tuple[Path, dict[str, Any]]] = []  # (output file, extraction result)
     total_terms = 0
     total_redflags = 0
     total_problems = 0
@@ -3624,31 +3669,36 @@ def main():
                             if figs:
                                 card['figures'] = figs
 
-                # Now add to combined list (with preserved los_id)
-                all_cards.extend(result['cards'])
+                results.append((output_file, result))
 
-                # Count by type
-                for card in result['cards']:
-                    if card['type'] == 'term':
-                        total_terms += 1
-                    elif card['type'] == 'redflag':
-                        total_redflags += 1
-                    elif card['type'] == 'problem':
-                        total_problems += 1
-                    elif card['type'] == 'vignette':
-                        total_vignettes += 1
-                    elif card['type'] == 'interview':
-                        total_interviews += 1
-                    # Count cards with actuarial notes
-                    if card.get('actuarial_mapping'):
-                        total_actuarial_notes += 1
+    glossary_dropped, glossary_differing = drop_glossary_duplicates([r for _, r in results])
 
-                # Write per-file YAML
-                with open(output_file, 'w', encoding='utf-8') as f:
-                    yaml.dump(result, f, Dumper=CardDumper, default_flow_style=False, allow_unicode=True, width=1000)
+    all_cards = []
+    for output_file, result in results:
+        all_cards.extend(result['cards'])
 
-                if args.verbose:
-                    print(f"  Extracted: {len(result['cards'])} cards")
+        # Count by type
+        for card in result['cards']:
+            if card['type'] == 'term':
+                total_terms += 1
+            elif card['type'] == 'redflag':
+                total_redflags += 1
+            elif card['type'] == 'problem':
+                total_problems += 1
+            elif card['type'] == 'vignette':
+                total_vignettes += 1
+            elif card['type'] == 'interview':
+                total_interviews += 1
+            # Count cards with actuarial notes
+            if card.get('actuarial_mapping'):
+                total_actuarial_notes += 1
+
+        # Write per-file YAML
+        with open(output_file, 'w', encoding='utf-8') as f:
+            yaml.dump(result, f, Dumper=CardDumper, default_flow_style=False, allow_unicode=True, width=1000)
+
+        if args.verbose:
+            print(f"  {output_file.name}: {len(result['cards'])} cards")
 
     # Deduplicate cards within volume
     original_count = len(all_cards)
@@ -3675,6 +3725,9 @@ def main():
         print(f"  - {card_type}: {count}")
     if dedup_count > 0:
         print(f"  - Duplicates removed: {dedup_count}")
+    if glossary_dropped:
+        print(f"  - Glossary cards dropped (a module defines the term): {glossary_dropped}, "
+              f"{glossary_differing} with a different back")
     if total_actuarial_notes > 0:
         print(f"  📊 Actuarial notes embedded: {total_actuarial_notes}")
     print(f"Output: {combined_file}")
