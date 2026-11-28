@@ -67,13 +67,22 @@ key, split into `common` and `specialized`).
 
 Format: `{los_prefix_lower}-{volume}-{chapter}-{TYPE}-{slug}`
 
-Examples:
-- `trb-m1-1-TERM-cuped` (RLHF Book, module 1, chapter 1, term card on CUPED)
-- `bll-m3-2-PROBLEM-bpe-training` (LLM from Scratch, module 3, chapter 2)
+- `los_prefix_lower`: `los.prefix` of the guide's `guide_qa.yaml`, in lower case.
+  `make cards` warns when the chapters use another LOS prefix.
+- `volume`: the module of the file (`03_m3_x.tex` → `m3`), `app` for an appendix,
+  or the real volume in a multi-volume guide (`vol1`).
+- `chapter`: the file's leading number, or the appendix letter.
+- `slug`: the title in upper case with underscores, at most 50 characters. A slug
+  under 4 characters gets a short hash of the title.
 
-Enforcement: `tooling.cards.extract_cards` maintains a `seen_ids` set and fails
-extraction on collision. IDs are deterministic (same LaTeX input → same ID
-across rebuilds).
+Examples:
+- `trb-m1-1-TERM-CUPED` (RLHF Book, module 1, file 01, term card on CUPED)
+- `bll-m3-3-PROB-BPE_TRAINING` (LLM from Scratch, module 3, file 03)
+- `mad-app-c-TERM-AI_H0A40E3` (glossary appendix, short title)
+
+`tooling.cards.extract_cards` keeps a `seen_ids` set. A collision gets a hash of
+the card's title and body, and is listed at the end of `make cards`. IDs are
+deterministic (same LaTeX input → same ID across rebuilds).
 
 ## Card presentation rules
 

@@ -311,31 +311,18 @@ def slugify(text: str, max_len: int = 50) -> str:
 _id_collision_warnings: list[str] = []
 _generic_front_warnings: list[str] = []
 
-# Module-level guide slug for cross-guide ID uniqueness.
-# Set by main() via --guide-slug or auto-detected from output path.
-_guide_slug_default: str | None = None
+# ID prefix (the guide's LOS prefix in lower case), set by main().
+_id_prefix: str | None = None
+# (volume, chapter) parts of the IDs of the file being processed, set by process_file().
+_id_scope: tuple[str, str] | None = None
 
-
-def make_unique_id(base_id: str, seen_ids: set) -> str:
-    """Generate unique ID by adding counter suffix if collision detected.
-
-    DEPRECATED: Use generate_card_id() instead for new code.
-    This function is retained for backwards compatibility with existing
-    extraction functions that have their own semantic fallback logic.
-    """
-    if base_id not in seen_ids:
-        seen_ids.add(base_id)
-        return base_id
-
-    # Collision - add counter suffix and warn
-    counter = 2
-    while f"{base_id}_{counter}" in seen_ids:
-        counter += 1
-    unique_id = f"{base_id}_{counter}"
-    seen_ids.add(unique_id)
-
-    _id_collision_warnings.append(f"ID collision: {base_id} -> {unique_id}")
-    return unique_id
+# Before 2026-11-28 an ID began with the first path part ("chapters") and used the LOS
+# tag when the title was short. los_id values assigned by hand are stored under those
+# IDs, so each card's old ID is computed alongside and main() falls back to it. Delete
+# these (and _legacy_card_id) once every consuming repo has re-extracted its cards.
+_legacy_prefix: str | None = None
+_legacy_seen: set[str] = set()
+_legacy_ids: dict[str, str] = {}  # new ID -> old ID
 
 
 # Default set of generic titles that require semantic content fallback
@@ -382,6 +369,30 @@ def _extract_semantic_text(body: str) -> str:
     return ""
 
 
+def _semantic_slug(title: str, body: str, generic_titles: frozenset) -> str:
+    """Slug of the title, or of the first meaningful body line when the title is generic."""
+    if title.lower().strip() not in generic_titles:
+        return slugify(title, 50)
+    semantic_text = _extract_semantic_text(body)
+    return slugify(semantic_text[:60], 50) if semantic_text else ""
+
+
+def _legacy_card_id(volume: str, chapter: str, card_type: str, title: str, body: str,
+                    los_id: str | None, slug: str) -> str:
+    """The ID this card had before the prefix change (see _legacy_ids)."""
+    if len(slug) < 8 and los_id:
+        slug = '_'.join(sorted(p.strip().replace('-', '_').replace('.', '_').upper() for p in los_id.split(',')))
+    if len(slug) < 4:
+        slug = f"H{hashlib.md5((title + body).encode()).hexdigest()[:8].upper()}"
+    base_id = f"{volume}-{chapter}-{card_type}-{slug}"
+    if _legacy_prefix:
+        base_id = f"{_legacy_prefix}-{base_id}"
+    if base_id in _legacy_seen:
+        base_id += f"_H{hashlib.md5((title + body).encode()).hexdigest()[:6].upper()}"
+    _legacy_seen.add(base_id)
+    return base_id
+
+
 def generate_card_id(
     volume: str,
     chapter: str,
@@ -391,59 +402,38 @@ def generate_card_id(
     los_id: str | None,
     seen_ids: set,
     generic_titles: frozenset | None = None,
-    guide_slug: str | None = None
 ) -> str:
-    """Generate stable, semantic card ID with intelligent fallbacks.
+    """Generate a stable card ID: ``{los_prefix}-{volume}-{chapter}-{TYPE}-{slug}``.
 
-    Priority:
-    1. Semantic slug from title (if not generic)
-    2. Semantic slug from body content (if title is generic)
-    3. LOS-based slug (if body is too short)
-    4. Content hash (deterministic collision resolution)
+    The slug comes from the title, or from the body when the title is generic. A
+    slug under 4 characters ("C", "AI") gets a short content hash, so that "C" and
+    "C++" stay apart. A collision gets a hash of title and body.
 
     Args:
-        volume: Volume identifier (e.g., 'vol1')
-        chapter: Chapter identifier (e.g., 'ch04')
-        card_type: Card type for ID prefix (e.g., 'TERM', 'RF', 'PROB')
+        volume, chapter: ID parts used when no file is being processed (tests);
+            process_file() sets the real ones from the file name (see id_scope)
+        card_type: Card type for the ID (e.g., 'TERM', 'RF', 'PROB')
         title: Card title (may be generic)
         body: Card body content for semantic extraction
-        los_id: Optional LOS reference for fallback
+        los_id: LOS reference; only the legacy ID uses it
         seen_ids: Set of already-used IDs for collision detection
         generic_titles: Optional override of default generic title set
-        guide_slug: Optional guide identifier for cross-guide uniqueness
 
     Returns:
         Unique, deterministic card ID
     """
     generic_titles = generic_titles or GENERIC_TITLES
-
-    # Step 1: Try title-based slug
-    title_clean = title.lower().strip()
-    if title_clean not in generic_titles:
-        slug = slugify(title, 50)
-    else:
-        # Step 2: Extract semantic content from body
-        semantic_text = _extract_semantic_text(body)
-        slug = slugify(semantic_text[:60], 50) if semantic_text else ""
-
-    # Step 3: LOS fallback if slug too short
-    if len(slug) < 8 and los_id:
-        los_parts = [p.strip().replace('-', '_').replace('.', '_').upper()
-                     for p in los_id.split(',')]
-        slug = '_'.join(sorted(los_parts))
-
-    # Step 4: Content hash fallback if still too short
+    raw_slug = _semantic_slug(title, body, generic_titles)
+    slug = raw_slug
     if len(slug) < 4:
-        content_hash = hashlib.md5((title + body).encode()).hexdigest()[:8]
-        slug = f"H{content_hash.upper()}"
+        seed = title + body if title.lower().strip() in generic_titles else title
+        pad = f"H{hashlib.md5(seed.encode()).hexdigest()[:6].upper()}"
+        slug = f"{slug}_{pad}" if slug else pad
 
-    # Build ID with optional guide prefix for cross-guide uniqueness
-    # Use explicit arg first, then fall back to module-level default
-    effective_slug = guide_slug or _guide_slug_default
-    if effective_slug:
-        base_id = f"{effective_slug}-{volume}-{chapter}-{card_type}-{slug}"
-    else:
-        base_id = f"{volume}-{chapter}-{card_type}-{slug}"
+    id_volume, id_chapter = _id_scope or (volume, chapter)
+    base_id = f"{id_volume}-{id_chapter}-{card_type}-{slug}"
+    if _id_prefix:
+        base_id = f"{_id_prefix}-{base_id}"
 
     # Collision resolution with deterministic hash
     if base_id in seen_ids:
@@ -452,6 +442,7 @@ def generate_card_id(
         _id_collision_warnings.append(f"Hash-resolved: {base_id}")
 
     seen_ids.add(base_id)
+    _legacy_ids.setdefault(base_id, _legacy_card_id(volume, chapter, card_type, title, body, los_id, raw_slug))
     return base_id
 
 
@@ -579,6 +570,25 @@ def extract_volume_chapter(filepath: Path) -> tuple[str, str]:
     chapter = f"ch{chapter_match.group(1).zfill(2)}" if chapter_match else 'ch00'
 
     return volume, chapter
+
+
+def id_scope(filepath: Path, volume: str) -> tuple[str, str]:
+    """The ``{volume}-{chapter}`` parts of a file's card IDs.
+
+    ``01_m1_intro.tex`` → ``m1``, ``1``; an appendix ``C_glossary.tex`` → ``app``, ``c``;
+    in a multi-volume guide the real volume replaces the module
+    (``vol1_x/chapters/04_y.tex`` → ``vol1``, ``4``).
+    """
+    numbered = re.match(r'(\d+)(?:_m(\d+)(?=_|$))?', filepath.stem)
+    appendix = re.match(r'([A-Za-z])_', filepath.stem)
+    if numbered:
+        chapter = str(int(numbered.group(1)))
+        own = f"m{int(numbered.group(2) or chapter)}"
+    elif appendix:
+        chapter, own = appendix.group(1).lower(), 'app'
+    else:
+        chapter, own = re.sub(r'[^A-Za-z0-9]+', '_', filepath.stem).strip('_').lower()[:20] or '0', 'm0'
+    return (volume if volume != 'vol0' else own), chapter
 
 
 def _textcite_short(m: re.Match) -> str:
@@ -3454,6 +3464,8 @@ def process_file(filepath: Path, seen_ids: set) -> dict[str, Any]:
 
     # Extract volume and chapter from filepath
     volume, chapter = extract_volume_chapter(filepath)
+    global _id_scope
+    _id_scope = id_scope(filepath, volume)
 
     # Source includes volume prefix for clarity (e.g., "vol1/04_sample_size.tex")
     source = f"{volume}/{filepath.name}"
@@ -3501,6 +3513,7 @@ def process_file(filepath: Path, seen_ids: set) -> dict[str, Any]:
     # Cert-prep environments (ordering, matching)
     cards.extend(extract_orderings(content, source, volume, chapter, seen_ids))
     cards.extend(extract_matchings(content, source, volume, chapter, seen_ids))
+    _id_scope = None
 
     # Get company tags for this file
     company_tags = extract_company_tags(content)
@@ -3532,35 +3545,42 @@ def process_file(filepath: Path, seen_ids: set) -> dict[str, Any]:
     }
 
 
-def _resolve_tikz_setting(cli_choice: str, output_dir: Path) -> bool:
-    """Resolve the --render-tikz CLI choice to True/False.
-
-    "on"/"off" are explicit. "auto" reads `guide_qa.yaml.cards.render_tikz`
-    from the guide's root directory (two levels up from `cards/`). Absent
-    file or absent key -> False (backward compat for all existing guides).
-    """
-    if cli_choice == 'on':
-        return True
-    if cli_choice == 'off':
-        return False
-    # auto: look for guide_qa.yaml at <guide>/guide_qa.yaml
-    # output_dir is typically <guide>/notes/notebook/cards, so the guide dir
-    # is three levels up.
+def _load_guide_qa(output_dir: Path) -> dict[str, Any]:
+    """The guide's ``guide_qa.yaml``, found at or above ``output_dir`` ({} if absent or broken)."""
     guide_root = output_dir.resolve()
     for _ in range(4):
         candidate = guide_root / 'guide_qa.yaml'
         if candidate.exists():
             try:
                 with open(candidate, encoding='utf-8') as f:
-                    data = yaml.safe_load(f) or {}
-                return bool((data.get('cards') or {}).get('render_tikz', False))
-            except Exception as exc:  # noqa: BLE001 — fall back to no-render, visibly
-                warn_audit_error("extract_cards.render_tikz", candidate, exc)
-                return False
+                    return yaml.safe_load(f) or {}
+            except Exception as exc:  # noqa: BLE001 — fall back to defaults, visibly
+                warn_audit_error("extract_cards.guide_qa", candidate, exc)
+                return {}
         if guide_root.parent == guide_root:
             break
         guide_root = guide_root.parent
-    return False
+    return {}
+
+
+def _resolve_tikz_setting(cli_choice: str, output_dir: Path) -> bool:
+    """Resolve the --render-tikz CLI choice to True/False.
+
+    "on"/"off" are explicit. "auto" reads `guide_qa.yaml.cards.render_tikz`
+    from the guide's root directory. Absent file or absent key -> False.
+    """
+    if cli_choice != 'auto':
+        return cli_choice == 'on'
+    return bool((_load_guide_qa(output_dir).get('cards') or {}).get('render_tikz', False))
+
+
+def _los_prefix_mismatch(declared: str, cards: list[dict[str, Any]]) -> str | None:
+    """The LOS prefix most cards use, when it is not the declared one."""
+    used = Counter(m.group(1) for c in cards if (m := re.match(r'([A-Z][A-Z0-9]*)-\d', c.get('los_id') or '')))
+    if not used:
+        return None
+    prefix = used.most_common(1)[0][0]
+    return prefix if prefix.lower() != declared.lower() else None
 
 
 def main():
@@ -3583,10 +3603,8 @@ def main():
         help='Print detailed extraction info'
     )
     parser.add_argument(
-        '--guide-slug',
-        help='Guide identifier for cross-guide ID uniqueness. '
-             'Auto-detected from output path if not provided '
-             '(e.g., manning_rlhf_book/notes/... -> manning_rlhf_book)'
+        '--id-prefix',
+        help='Prefix of the card IDs (default: guide_qa.yaml los.prefix, in lower case)'
     )
     parser.add_argument(
         '--render-tikz',
@@ -3614,26 +3632,17 @@ def main():
     else:
         configure_tikz_rendering(enabled=False)
 
-    # Set module-level guide slug for ID generation
-    global _guide_slug_default
-    if args.guide_slug:
-        _guide_slug_default = args.guide_slug
-    else:
-        # Auto-detect from first input file path:
-        # manning_rlhf_book/notes/notebook/chapters/01_*.tex -> manning_rlhf_book
-        first_file = args.files[0]
-        # Resolve globs to get actual path
-        if '*' in first_file:
-            matches = list(Path('.').glob(first_file))
-            first_file = str(matches[0]) if matches else first_file
-        input_parts = Path(first_file).parts
-        if input_parts:
-            candidate = input_parts[0]
-            # Skip if not a real guide directory
-            if candidate not in ('.', '..', 'shared', 'scripts', 'output', '/', 'cards'):
-                _guide_slug_default = candidate
-    if args.verbose and _guide_slug_default:
-        print(f"Guide slug: {_guide_slug_default}")
+    # Card IDs start with the guide's LOS prefix
+    global _id_prefix, _legacy_prefix
+    declared_prefix = args.id_prefix or (_load_guide_qa(output_dir).get('los') or {}).get('prefix')
+    _id_prefix = str(declared_prefix).lower() if declared_prefix else None
+    _legacy_prefix = Path(args.files[0]).parts[0] if len(Path(args.files[0]).parts) > 1 else None
+    if _legacy_prefix in ('.', '..', 'shared', 'scripts', 'output', '/', 'cards'):
+        _legacy_prefix = None
+    _legacy_seen.clear()
+    _legacy_ids.clear()
+    if args.verbose:
+        print(f"Card ID prefix: {_id_prefix}")
 
     results: list[tuple[Path, dict[str, Any]]] = []  # (output file, extraction result)
     total_terms = 0
@@ -3667,8 +3676,9 @@ def main():
                 existing_los_ids = load_existing_los_ids(output_file)
                 los_preserved_count = 0
                 for card in result['cards']:
-                    if not card.get('los_id') and card['id'] in existing_los_ids:
-                        card['los_id'] = existing_los_ids[card['id']]
+                    preserved = existing_los_ids.get(card['id']) or existing_los_ids.get(_legacy_ids.get(card['id']))
+                    if not card.get('los_id') and preserved:
+                        card['los_id'] = preserved
                         los_preserved_count += 1
                         # Also update tags to include the preserved los_id
                         los_tag = f"los:{card['los_id'].replace(' ', '_')}"
@@ -3761,6 +3771,12 @@ def main():
             print(f"  {warning}", file=sys.stderr)
         if len(_id_collision_warnings) > 10:
             print(f"  ... and {len(_id_collision_warnings) - 10} more", file=sys.stderr)
+
+    used_prefix = _los_prefix_mismatch(_id_prefix, all_cards) if _id_prefix else None
+    if used_prefix:
+        has_warnings = True
+        print(f"\n⚠️  guide_qa.yaml los.prefix is {_id_prefix.upper()} but the chapters use {used_prefix}; "
+              "the card IDs use the former", file=sys.stderr)
 
     if _difficulty_warnings:
         has_warnings = True
