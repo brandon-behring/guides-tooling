@@ -228,3 +228,48 @@ def test_a_commented_out_header_is_not_the_title(tmp_path):
     mods = {f"0{n}_m{n}.tex": r"% \moduleheader{M0}{Old Title}{x}" "\n" + _module(t, f"What tools support {t.lower()}?")
             for n, t in enumerate(["Caching", "Queues", "Locks"], 1)}
     assert len(_guide(tmp_path, mods).stubs) == 3
+
+
+# --- found by the agy review of this rule, 2026-11-28 ----------------------------------------
+
+def test_a_percent_inside_verb_is_not_a_comment():
+    body = r"\item What does \verb|a % b| compute for negative integers in Python? \hfill\textit{(TA-1.1)}"
+    (item,) = iter_checkpoint_items(body + "\n" + r"\end{enumerate}")
+    assert item.los == "TA-1.1" and len(checkpoint_words(item.body)) == 10  # "%" is not a word
+
+
+def test_a_label_that_is_not_a_los_id_is_not_part_of_the_item():
+    body = r"\item[Q1] What are common mistakes? \hfill\textit{(TA-1.1)}" "\n" r"\end{enumerate}"
+    (item,) = iter_checkpoint_items(body)
+    assert checkpoint_words(item.body) == ["what", "are", "common", "mistakes"]
+
+
+def test_a_line_break_is_not_a_word_and_eats_no_word():
+    assert checkpoint_words(r"What fails in practice?\\Give one example.") == [
+        "what", "fails", "in", "practice", "give", "one", "example"]
+    assert checkpoint_words(r"What are the tradeoffs? \\[4pt] Explain.") == ["what", "are", "the", "tradeoffs", "explain"]
+
+
+def test_a_tag_with_a_note_in_parentheses_is_a_tag():
+    body = rf"\item {LONG} \hfill\textit{{(TA-1.1 (recall))}}" "\n" r"\end{enumerate}"
+    assert [i.los for i in iter_checkpoint_items(body)] == ["TA-1.1"]
+
+
+def test_a_tag_missing_its_parenthesis_does_not_swallow_the_next_item():
+    body = (rf"\item {LONG} \hfill\textit{{(TA-1.1}}" "\n"
+            rf"\item {LONG} \hfill\textit{{(TA-1.2)}}" "\n" r"\end{enumerate}")
+    assert [i.los for i in iter_checkpoint_items(body)] == ["TA-1.2"]
+
+
+def test_an_item_with_no_words_is_a_stub_wherever_it_stands(tmp_path):
+    found = _guide(tmp_path, {"01_m1.tex": _module("One", "???"), "02_m2.tex": _module("Two", LONG)})
+    assert (found.total, found.short, len(found.stubs)) == (2, 1, 1)
+
+
+def test_the_short_title_of_a_chapter_is_a_title_too(tmp_path):
+    def mod(short: str, title: str) -> str:
+        return (rf"\chapter[{short}]{{{title}}}" "\n" r"\begin{checkpointbox}\begin{enumerate}" "\n"
+                rf"\item[TA-1.1] What tools support {short.lower()}?" "\n" r"\end{enumerate}\end{checkpointbox}")
+    mods = {f"0{n}_m{n}.tex": mod(s, t) for n, (s, t) in enumerate(
+        [("Caching", "Caching at the Edge"), ("Queues", "Queues and Streams"), ("Locks", "Locks in Practice")], 1)}
+    assert len(_guide(tmp_path, mods).stubs) == 3

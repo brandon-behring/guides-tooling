@@ -962,8 +962,10 @@ def convert_latex_to_anki(text: str) -> str:
     )
 
     # Text symbols that the generic command strip would delete
-    text = re.sub(r'\\(?:ldots|dots|textellipsis)\b(?:\{\})?', '…', text)
-    text = re.sub(r'\\S(?![A-Za-z])(?:\{\})?[ ~]?', '§', text)
+    # Not after a backslash: in \\S and \\dots the first two characters are a line break.
+    # \S{} keeps the space after it; "\S " and \S~ do not.
+    text = re.sub(r'(?<!\\)\\(?:ldots|dots|textellipsis)\b(?:\{\})?', '…', text)
+    text = re.sub(r'(?<!\\)\\S(?![A-Za-z])(?:\{\}|[ ~]?)', '§', text)
 
     # Now safe to remove remaining LaTeX commands outside math/code
     text = re.sub(r'\\[a-zA-Z]+\s*', '', text)

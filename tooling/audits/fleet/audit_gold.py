@@ -157,16 +157,20 @@ CHECKPOINT_ITEM_RE = re.compile(
 _LOS_ID = r"[A-Z][A-Z0-9-]*-\d[\d.]*"
 # The other checkpoint form: ``\item Question text \hfill\textit{(LOS-1.2)}``.
 CHECKPOINT_HFILL_TAG_RE = re.compile(
-    r"\\hfill\s*\\textit\s*\{\s*\(\s*(" + _LOS_ID + r")[^)]*\)\s*\}"
+    # After the ID, a note that stays on the line and inside the braces: "(TA-1.2, recall)",
+    # "(TA-1.2 (recall))". A tag with its ")" missing matches nothing, not the next item's tag.
+    r"\\hfill\s*\\textit\s*\{\s*\(\s*(" + _LOS_ID + r")(?:[^(){}\n]|\([^(){}\n]*\))*\)\s*\}"
 )
 _BRACKET_LOS_RE = re.compile(r"\s*\[\s*(" + _LOS_ID + r")\s*\]")
+# Any other optional label (\item[Q1], \item[\textbf{a}]) is a label, not words of the item.
+_ITEM_LABEL_RE = re.compile(r"\s*\[[^\]]*\]")
 _ITEM_TOKEN_RE = re.compile(
     r"\\(begin|end)\s*\{[^{}]*\}|\\item\b|" + CHECKPOINT_HFILL_TAG_RE.pattern
 )
-# A comment runs from an unescaped % to the end of its line; in ``\\\\%`` the backslashes
-# are a line break and the % is not escaped.
-_COMMENT_RE = re.compile(r"(?m)(?<!\\)((?:\\\\)*)%.*$")
 _VERBATIM_RE = re.compile(r"\\begin\{(verbatim\*?|lstlisting|minted)\}.*?\\end\{\1\}", re.DOTALL)
+# A comment runs from a live % to the end of its line. Not live: the % of ``\%``, and a %
+# inside ``\verb|..|``. In ``\\%`` the backslashes are a line break and the % is live.
+_DEAD_RE = re.compile(r"\\verb\*?(?P<d>[^a-zA-Z*\s]).*?(?P=d)|\\.|(?P<comment>%[^\n]*)")
 
 
 def _blank(m: re.Match) -> str:
@@ -174,9 +178,9 @@ def _blank(m: re.Match) -> str:
 
 
 def mask_dead_text(content: str) -> str:
-    """``content`` with comments and verbatim listings blanked, every offset and line kept."""
-    live = _COMMENT_RE.sub(lambda m: m.group(1) + " " * (len(m.group(0)) - len(m.group(1))), content)
-    return _VERBATIM_RE.sub(_blank, live)
+    """``content`` with verbatim listings and comments blanked, every offset and line kept."""
+    live = _VERBATIM_RE.sub(_blank, content)
+    return _DEAD_RE.sub(lambda m: " " * len(m.group(0)) if m.group("comment") else m.group(0), live)
 
 
 class CheckpointItem(NamedTuple):
@@ -218,7 +222,8 @@ def iter_checkpoint_items(content: str) -> list[CheckpointItem]:
         else:                         # \item
             close(depth, tok.start())
             bracket = _BRACKET_LOS_RE.match(live, tok.end())
-            item = [tok.start(), bracket.end() if bracket else tok.end(), len(live),
+            label = bracket or _ITEM_LABEL_RE.match(live, tok.end())
+            item = [tok.start(), label.end() if label else tok.end(), len(live),
                     bracket.group(1) if bracket else None]
             open_at[depth] = item
             found.append(item)
@@ -544,9 +549,10 @@ STUB_MIN_FRAME_WORDS = 3
 _TITLE_SLOT = "\0"
 _WORD_EDGE_RE = re.compile(r"^(?:(?![+#])[\W_])+|(?:(?![+#])[\W_])+$")
 _MODULE_KEY_RE = re.compile(r"(?:^|_)(m\d+)(?=_|$)")
+_BRACED = r"\{((?:[^{}]|\{[^{}]*\})*)\}"
 _MODULE_TITLE_RE = re.compile(
-    r"\\moduleheader\s*\{[^{}]*\}\s*\{((?:[^{}]|\{[^{}]*\})*)\}"
-    r"|\\chapter\*?\s*(?:\[[^\]]*\])?\s*\{((?:[^{}]|\{[^{}]*\})*)\}"
+    r"\\moduleheader\s*" + _BRACED + r"\s*" + _BRACED
+    + r"|\\chapter\*?\s*(?:\[([^\]]*)\])?\s*" + _BRACED
 )
 _FILE_TITLE_RE = re.compile(r"^(?:\d+_)?(?:m\d+_)?(.*)$")
 
@@ -562,12 +568,13 @@ class CheckpointStubs(NamedTuple):
 def checkpoint_words(body: str) -> list[str]:
     r"""The words of a checkpoint item, lower-cased, as G1 counts and compares them.
 
-    Macro names, their [..] options and environment names go, {..} contents stay; ``~``
-    separates words; a word is any token with a letter or digit, so "a" and "3" count
+    Macro names, their [..] options, environment names and line breaks go, {..} contents
+    stay; ``~`` separates words; a word is any token with a letter or digit, so "a" and "3" count
     and a bare "?" or "--" does not. Punctuation at a word's edges is dropped, except
     ``+`` and ``#``, which tell C, C++ and C# apart.
     """
-    text = re.sub(r"\\(?:begin|end)\s*\{[^{}]*\}(?:\[[^\]]*\])?", " ", body.replace("~", " "))
+    text = re.sub(r"\\(?:begin|end)\s*\{[^{}]*\}(?:\s*\[[^\]]*\])?", " ", body.replace("~", " "))
+    text = re.sub(r"\\\\\*?(?:\s*\[[^\]]*\])?", " ", text)   # a line break, with its [4pt]
     text = re.sub(r"\\([_&%#$])", r"\1", text)
     text = re.sub(r"\\[a-zA-Z]+\*?(\[[^\]]*\])?", " ", text)
     text = re.sub(r"[{}]", " ", text).lower()
@@ -579,8 +586,8 @@ def _module_titles(content: str, stem: str) -> list[list[str]]:
     """The module's title as words: from its header, and from its file name."""
     titles = [checkpoint_words(_FILE_TITLE_RE.match(stem).group(1).replace("_", " "))]
     m = _MODULE_TITLE_RE.search(mask_dead_text(content))
-    if m:
-        titles.append(checkpoint_words(m.group(1) or m.group(2) or ""))
+    if m:  # \moduleheader{id}{title}, or \chapter[short title]{title}
+        titles += [checkpoint_words(t) for t in m.group(2, 3, 4) if t]
     return sorted((t for t in titles if t), key=len, reverse=True)
 
 
@@ -637,8 +644,9 @@ def checkpoint_stubs(chapters_dir: Path) -> CheckpointStubs:
         for key in keys:
             if key:
                 modules.setdefault(key, set()).add(module)
+    # An item with no words at all is a stub wherever it stands: there is no text to repeat.
     named = [(name, los, text) for (name, _module, los, text, keys), short in zip(items, short_keys)
-             if short and any(key and len(modules[key]) >= STUB_MIN_MODULES for key in keys)]
+             if short and (not keys[0] or any(key and len(modules[key]) >= STUB_MIN_MODULES for key in keys))]
     return CheckpointStubs(len(items), sum(short_keys), named, unreadable)
 
 

@@ -349,7 +349,7 @@ def main() -> int:
         description="Check LaTeX log for presentation-quality warnings"
     )
     parser.add_argument("logfile", nargs="+",
-                        help="Path to LaTeX .log file; of several, the newest that exists is read (the first, on a tie)")
+                        help="Path to LaTeX .log file; of several, the newest non-empty one is read (the first, on a tie)")
     parser.add_argument(
         "--threshold-red", type=int, default=5,
         help="Fail if overfull >=50pt count exceeds N (default: 5)"
@@ -362,7 +362,9 @@ def main() -> int:
 
     # The newest log describes the sources as they are: after `make pilot`, an older
     # main_digital.log would otherwise report an earlier state of the guide.
-    logfile = max((f for f in args.logfile if Path(f).is_file()), key=lambda f: Path(f).stat().st_mtime, default=None)
+    # An empty log is an aborted build, not a clean one, so it is never the one read.
+    logs = [f for f in args.logfile if Path(f).is_file() and Path(f).stat().st_size]
+    logfile = max(logs, key=lambda f: Path(f).stat().st_mtime, default=None)
     if logfile is None:
         print(f"Error: no log file found: {', '.join(args.logfile)}", file=sys.stderr)
         return 1
