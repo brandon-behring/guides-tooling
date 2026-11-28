@@ -473,12 +473,6 @@ def check_generic_front(card: dict) -> None:
             _generic_front_warnings.append(f"Generic front: {card_id} has '{pattern}'")
 
 
-_TRAILING_HEADER_RE = re.compile(
-    r'(?:^|\n)\s*(?:Answer\s*:|Key\s+Insight\s*:).*',
-    re.IGNORECASE | re.DOTALL,
-)
-
-
 def _has_unclosed_math(text: str) -> tuple[str, int] | None:
     r"""Detect whether ``text`` ends inside an unclosed math region.
 
@@ -529,164 +523,23 @@ def _has_unclosed_math(text: str) -> tuple[str, int] | None:
     return None
 
 
-def _extend_to_close_math(
-    text: str, cut_pos: int, max_extension: int = 400
-) -> int:
-    r"""Extend ``cut_pos`` to include a math-region closing delimiter.
+_DATA_URI_RE = re.compile(r'data:image/[^"\')\s]+')
 
-    If cutting ``text`` at ``cut_pos`` would leave a math region unclosed,
-    search forward for the matching closer. Extends the cut up to
-    ``max_extension`` additional characters. Returns the adjusted cut
-    position or ``cut_pos`` if no adjustment is needed.
+# Fields longer than their card type's review limit: (card_id, field, length, limit).
+_long_field_warnings: list[tuple[str, str, int, int]] = []
 
-    Falls back to rolling the cut *back* to before the opening delimiter
-    when extension would exceed the budget — better to drop the equation
-    entirely than emit broken LaTeX.
+
+def keep_full(text: str, limit: int, card_id: str, field: str) -> str:
+    """Return ``text`` unchanged; record a warning when it is longer than ``limit``.
+
+    Cards used to be cut at ``limit`` with no trace, which dropped answers and
+    conditions. The text is now always kept, and ``main`` prints the long fields
+    so the source can be split. An embedded base64 image does not count.
     """
-    prefix = text[:cut_pos]
-    unclosed = _has_unclosed_math(prefix)
-    if unclosed is None:
-        return cut_pos
-
-    kind, open_pos = unclosed
-    closer_for = {
-        "display_bracket": (r'\\\]', 2),    # \]
-        "display_dollar": (r'\$\$', 2),     # $$
-        "inline_paren": (r'\\\)', 2),       # \)
-        "inline_dollar": (r'(?<!\\)\$', 1),  # $
-    }
-    pattern, closer_len = closer_for[kind]
-
-    match = re.search(pattern, text[cut_pos:])
-    if match is not None and match.start() <= max_extension:
-        return cut_pos + match.start() + closer_len
-
-    # Can't extend — roll back to before the opener so the truncated text
-    # is at least well-formed (no half-equation).
-    return open_pos
-
-
-def truncate_at_sentence(text: str, max_len: int) -> str:
-    """Truncate at sentence boundary, not mid-word, and math-safe.
-
-    Finds the last sentence-ending punctuation before ``max_len``. If found
-    at >40% of content, truncates there. Falls back to word boundary when
-    no sentence boundary exists. Always preserves complete math regions —
-    never leaves ``\\[`` without ``\\]`` or ``$`` without matching ``$``.
-
-    Special handling:
-    - Embedded images (base64): uses higher limit to preserve integrity.
-    - Answer/Key Insight sections: if truncation would drop trailing
-      structural headers, they are appended after the truncated body.
-    - Math regions: if the chosen cut falls inside ``\\[...\\]``, ``$...$``,
-      ``$$...$$``, or ``\\(...\\)``, the cut is extended to include the
-      closing delimiter (up to 400 chars) or rolled back to before the
-      opener.
-    """
-    # If content has embedded images, use higher limit to preserve them
-    if 'data:image' in text and 'base64' in text:
-        max_len = max(max_len, 15000)  # Allow up to 15KB for image content
-
-    if len(text) <= max_len:
-        return text
-    truncated = text[:max_len]
-
-    # Don't truncate in the middle of an HTML img tag
-    if '<img ' in truncated and '</img>' not in truncated and '>' not in truncated[truncated.rfind('<img'):]:
-        # Find the end of the last complete img tag before max_len
-        last_img_end = truncated.rfind('>')
-        if last_img_end > max_len * 0.5:
-            truncated = truncated[:last_img_end + 1]
-
-    # Try sentence boundary (40% threshold - was 60%)
-    result = None
-    cut_pos: int | None = None
-    for punct in ['. ', '! ', '? ', '.\n', '!\n', '?\n']:
-        last_boundary = truncated.rfind(punct)
-        if last_boundary > max_len * 0.4:
-            cut_pos = last_boundary + 1
-            break
-
-    if cut_pos is None:
-        # Fallback: word boundary (don't cut mid-word)
-        last_space = truncated.rfind(' ')
-        if last_space > max_len * 0.8:
-            cut_pos = last_space
-            ellipsis = '...'
-        else:
-            # Last resort: hard truncate
-            cut_pos = max_len
-            ellipsis = '...'
-    else:
-        ellipsis = ''
-
-    # Math-safety adjustment: never leave a math region unclosed.
-    safe_cut = _extend_to_close_math(text, cut_pos)
-    if safe_cut != cut_pos:
-        # When math extension is applied, drop the ellipsis — the card ends
-        # with a complete equation which is a natural terminator.
-        ellipsis = ''
-        cut_pos = safe_cut
-
-    result = text[:cut_pos].strip()
-    if ellipsis and not result.endswith(ellipsis):
-        result = result + ellipsis
-
-    # Preserve trailing Answer/Key Insight sections lost to truncation.
-    # These headers are always at the END of solution blocks and are the
-    # most important part for the solution quality audit.
-    result = _restore_trailing_headers(text, result)
-
-    return result
-
-
-def _restore_trailing_headers(full_text: str, truncated: str) -> str:
-    """Append Answer/Key Insight sections from full_text if truncation dropped them.
-
-    Only appends sections that exist in full_text but not in truncated.
-    Each restored section is capped at 300 chars to keep cards reviewable.
-    """
-    headers_to_check = [
-        (re.compile(r'Answer\s*:', re.IGNORECASE), 'Answer'),
-        (re.compile(r'Key\s+Insight\s*:', re.IGNORECASE), 'Key Insight'),
-    ]
-
-    appended: list[str] = []
-    for pattern, label in headers_to_check:
-        if pattern.search(truncated):
-            continue  # Already present
-        match = pattern.search(full_text)
-        if not match:
-            continue  # Not in source either
-
-        # Extract from the header to the next header or end of text
-        start = match.start()
-        # Find the start of the next structural header after this one
-        next_header = re.search(
-            r'\n\s*(?:Answer\s*:|Key\s+Insight\s*:|Approach\s*:)',
-            full_text[match.end():],
-            re.IGNORECASE,
-        )
-        if next_header:
-            section = full_text[start:match.end() + next_header.start()].strip()
-        else:
-            section = full_text[start:].strip()
-
-        # Cap section length to keep cards reviewable
-        if len(section) > 300:
-            # Truncate at last sentence within 300 chars
-            cut = section[:300]
-            last_period = cut.rfind('. ')
-            if last_period > 100:
-                section = cut[:last_period + 1]
-            else:
-                section = cut.rstrip() + '...'
-
-        appended.append(section)
-
-    if appended:
-        return truncated + '\n\n' + '\n\n'.join(appended)
-    return truncated
+    length = len(_DATA_URI_RE.sub('', text))
+    if length > limit:
+        _long_field_warnings.append((card_id, field, length, limit))
+    return text
 
 
 def extract_volume_chapter(filepath: Path) -> tuple[str, str]:
@@ -1409,7 +1262,7 @@ def extract_terms(content: str, source_file: str, volume: str, chapter: str, see
             'type': 'term',
             'id': card_id,
             'front': f"Define: {name}",
-            'back': truncate_at_sentence(definition, 400),  # Increased from 300
+            'back': keep_full(definition, 400, card_id, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
             'tags': tags
@@ -1458,7 +1311,7 @@ def extract_redflags(content: str, source_file: str, volume: str, chapter: str, 
             'type': 'redflag',
             'id': card_id,
             'front': f"Warning: {title}",
-            'back': truncate_at_sentence(body, 500),
+            'back': keep_full(body, 500, card_id, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
             'tags': tags
@@ -1574,8 +1427,8 @@ def extract_problems(content: str, source_file: str, volume: str, chapter: str, 
         card = {
             'type': 'problem',
             'id': card_id,
-            'front': truncate_at_sentence(problem_clean, 800),   # Increased from 600
-            'back': truncate_at_sentence(solution_clean, 8000),  # high cap: keep multi-step worked solutions intact (a 2000 cut dropped mid-solution values + triggered a duplicate, truncated Answer block)
+            'front': keep_full(problem_clean, 800, card_id, 'front'),
+            'back': keep_full(solution_clean, 8000, card_id, 'back'),
             'los_id': los_id if los_id else None,
             'source': source_file,
             'tags': tags,
@@ -1629,8 +1482,8 @@ def extract_problems(content: str, source_file: str, volume: str, chapter: str, 
         cards.append({
             'type': 'problem',
             'id': card_id,
-            'front': f"**{title}**\n\n{truncate_at_sentence(problem_clean, 750)}",
-            'back': truncate_at_sentence(solution_clean, 8000),  # Match problem card limit (high cap; see above)
+            'front': f"**{title}**\n\n{keep_full(problem_clean, 750, card_id, 'front')}",
+            'back': keep_full(solution_clean, 8000, card_id, 'back'),
             'los_id': None,  # problembox doesn't have LOS ID
             'source': source_file,
             'tags': tags
@@ -1715,10 +1568,9 @@ def extract_vignettes(content: str, source_file: str, volume: str, chapter: str,
             # No clear question split, use full body as back
             body_cleaned = clean_latex(body)
             front_text = f"Case Study: {title}"
-            # High cap: vignettes pose their questions as a bare enumerate (no
-            # \textbf{Question} marker), so the whole body lands here. A 2000-char
-            # cut dropped the final question; keep the full list intact.
-            back_text = truncate_at_sentence(body_cleaned, 8000)
+            # Vignettes pose their questions as a bare enumerate (no
+            # \textbf{Question} marker), so the whole body lands here.
+            back_text = body_cleaned
 
         # Append solution as Answer Rubric if found
         if solution:
@@ -1750,7 +1602,7 @@ def extract_vignettes(content: str, source_file: str, volume: str, chapter: str,
             'type': 'vignette',
             'id': card_id,
             'front': front_text,
-            'back': back_text,
+            'back': keep_full(back_text, 8000, card_id, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
             'tags': tags
@@ -1759,15 +1611,47 @@ def extract_vignettes(content: str, source_file: str, volume: str, chapter: str,
     return cards
 
 
-def extract_interview_contexts(content: str, source_file: str, volume: str, chapter: str, seen_ids: set) -> list[dict[str, Any]]:
-    r"""Extract interview strategy contexts with question-based fronts.
+# Titles that open like this already ask the candidate to do something.
+_IMPERATIVE_TITLE_RE = re.compile(
+    r"(?:tell|walk|explain|describe|design|build|compare|contrast|optimi[sz]e|trace|derive|implement|debug|"
+    r"diagnose|defend|justify|choose|pick|read|write|talk|give|show|sketch|improve|fix|make|estimate|prove|"
+    r"critique|evaluate|reduce|handle|scale|migrate|review|define|name|state|compute|propose|outline|convince|"
+    r"pitch|sell|take|set|find|add|turn|apply|predict|map)\s+(?!(?:vs\.?|versus|and|&|patterns?)\s)", re.IGNORECASE)
+_VERSUS_TITLE_RE = re.compile(r"[^,:;—]+\s(?:vs\.?|versus)\s[^,:;—]+")
 
-    Extracts actual interview questions from body content for active recall.
-    Falls back to title-based front only if no question pattern found.
+
+def _interview_front(title: str) -> str:
+    """The front of an interview card: a question made from its bracket title.
+
+    A title that is a question is used as is. Any other title is quoted in a
+    question frame, which stays grammatical for noun phrases, clauses and
+    imperatives alike.
+    """
+    title = re.sub(r"\s+", " ", clean_latex(title)).strip()
+    if len(title) > 1 and title[0] == title[-1] == '"' and title.count('"') == 2:
+        title = title[1:-1].strip()
+    if title.endswith(("?", '?"')):
+        return title
+    title = title.rstrip(" .")
+    quoted = f'"{title}"' if '"' not in title else f"“{title}”"
+    if _IMPERATIVE_TITLE_RE.match(title) or "?" in title:
+        return f"How would you respond to {quoted} in an interview?"
+    if _VERSUS_TITLE_RE.fullmatch(title):
+        return f"How would you compare the options in {quoted}?"
+    if re.match(r"(?:why|how|what|when|where|which|who|whether)\b", title, re.IGNORECASE):
+        return f"How would you explain {quoted} in an interview?"
+    return f"How would you discuss {quoted} in an interview?"
+
+
+def extract_interview_contexts(content: str, source_file: str, volume: str, chapter: str, seen_ids: set) -> list[dict[str, Any]]:
+    r"""Extract interview strategy contexts; the front is a question from the title.
 
     Supports two-optional-parameter syntax:
     - \begin{interviewcontext}[Title]...\end{interviewcontext}           - backward compatible
     - \begin{interviewcontext}[Title][LOS-ID]...\end{interviewcontext}   - with LOS reference
+
+    Without a title, the first sentence of the body stands in for it and the
+    card is reported as a generic front.
     """
     cards = []
 
@@ -1775,24 +1659,7 @@ def extract_interview_contexts(content: str, source_file: str, volume: str, chap
     # Two optional bracket parameters: Group 1 = title, Group 2 = LOS
     pattern = r'\\begin\{interviewcontext\}(?:\[([^\]]*)\])?(?:\[([^\]]*)\])?(.*?)\\end\{interviewcontext\}'
 
-    # Patterns to extract interview questions from body
-    question_patterns = [
-        r'[Ww]hen asked (?:about |")([^",]+)',  # "When asked about X"
-        r'[Hh]ow would you ([^?]+\?)',  # "How would you X?"
-        r'[Ww]hat (?:is|are) ([^?]+\?)',  # "What is X?"
-        r'[Ee]xplain (?:why |how )?([^.?]+)',  # "Explain why/how X"
-        r'[Ww]alk (?:me |us )?through ([^.?]+)',  # "Walk me through X"
-        r'[Dd]escribe ([^.?]+)',  # "Describe X"
-    ]
-
-    # Patterns to extract topic from body when no bracket title
-    topic_patterns = [
-        r'^(?:This|The) (?:question|topic|concept) (?:covers?|is about|addresses?) ([^.]+)',
-        r'^(?:Focus on|Emphasize|Highlight) ([^.]+)',
-        r'^Key (?:point|concept|idea)s?: ([^.]+)',
-    ]
-
-    for idx, match in enumerate(re.finditer(pattern, content, re.DOTALL)):
+    for match in re.finditer(pattern, content, re.DOTALL):
         bracket_title = match.group(1)
         los_id = match.group(2)  # None if not present
         los_ids = [x.strip() for x in los_id.split(',') if x.strip()] if los_id else []
@@ -1805,69 +1672,11 @@ def extract_interview_contexts(content: str, source_file: str, volume: str, chap
         body = re.sub(r'\\companytags\{[^}]*\}', '', body)
         body_clean = clean_latex(body)
 
-        # Determine title: use bracket title, or extract from body, or generic fallback
-        if bracket_title:
-            # Clean LaTeX quote marks from title
-            title = bracket_title.replace("``", "").replace("''", "").replace('"', '').strip()
-        else:
-            # Try to extract topic from body
-            extracted_topic = None
-            for t_pattern in topic_patterns:
-                t_match = re.search(t_pattern, body_clean)
-                if t_match:
-                    extracted_topic = t_match.group(1).strip()[:60]
-                    break
-
-            # If no topic extracted, use first meaningful words from body
-            if not extracted_topic:
-                # Get first sentence or first N words
-                first_sentence = body_clean.split('.')[0][:80]
-                if len(first_sentence) > 20:
-                    extracted_topic = first_sentence.rsplit(' ', 1)[0] + '...'
-                else:
-                    extracted_topic = f"Strategy {idx + 1}"
-
-            title = extracted_topic
-
-        # Try to extract actual interview question from body
-        front = None
-        for q_pattern in question_patterns:
-            q_match = re.search(q_pattern, body_clean)
-            if q_match:
-                question = q_match.group(1).strip()
-                # Truncate long questions, ensure ends cleanly
-                if len(question) > 100:
-                    question = question[:100].rsplit(' ', 1)[0] + '...'
-                front = f"Interview Q: {question}"
-                break
-
-        # Fallback to title if no question pattern found - generate specific prompt
-        if not front:
-            title_lower = title.lower()
-            # Generate context-aware prompt based on title
-            if 'why' in title_lower and 'matter' in title_lower:
-                front = f"Interview: Why does this matter? What business context should you lead with?"
-            elif 'example' in title_lower:
-                # Extract the concept being exemplified
-                concept = title.replace('Example', '').replace('example', '').strip()
-                front = f"Interview: Tell a STAR story about {concept}. What was the situation and outcome?"
-            elif 'practice' in title_lower and 'question' in title_lower:
-                # Use first meaningful sentence from body as the prompt
-                first_line = body_clean.split('\n')[0].strip()
-                if first_line and len(first_line) > 10:
-                    front = f"Interview: {first_line[:150]}"
-                else:
-                    front = f"Interview: Practice answering this question out loud."
-            elif 'template' in title_lower or 'structure' in title_lower:
-                front = f"Interview: What is the {title}? Walk through each step."
-            elif 'recovery' in title_lower or 'phrase' in title_lower:
-                front = f"Interview: What are key recovery phrases when stuck? When do you use each?"
-            elif 'best practice' in title_lower:
-                front = f"Interview: What are the {title}?"
-            else:
-                # Default: clean title and frame as "Explain..."
-                clean_title = title.replace("``", "").replace("''", "").replace('"', '').strip()
-                front = f"Interview: {clean_title}"
+        has_title = bool(bracket_title and bracket_title.strip())
+        raw_title = bracket_title if has_title else re.split(r'(?<=[.?!])\s', body_clean, maxsplit=1)[0]
+        # The ID slug uses the title without its quote marks.
+        title = raw_title.replace("``", "").replace("''", "").replace('"', '').strip()
+        front = _interview_front(raw_title)
 
         card_id = generate_card_id(
             volume=volume,
@@ -1878,6 +1687,8 @@ def extract_interview_contexts(content: str, source_file: str, volume: str, chap
             los_id=primary_los_id,
             seen_ids=seen_ids
         )
+        if not has_title:
+            _generic_front_warnings.append(f"Untitled interviewcontext: {card_id}")
 
         # Build tags (scope company tags to THIS context, not the file-global set)
         tags = ['type:interview', 'type:strategy']
@@ -1890,7 +1701,7 @@ def extract_interview_contexts(content: str, source_file: str, volume: str, chap
             'type': 'interview',
             'id': card_id,
             'front': front,
-            'back': truncate_at_sentence(body_clean, 3000),  # keep BOTH the 30s and 2min answers (the 600 cap dropped the 2min answer entirely)
+            'back': keep_full(body_clean, 3000, card_id, 'back'),
             'los_id': primary_los_id,
             'source': source_file,
             'tags': tags,
@@ -1949,7 +1760,7 @@ def extract_formulacards(content: str, source_file: str, volume: str, chapter: s
             'type': 'formula',
             'id': card_id,
             'front': f"Formula: {title}",
-            'back': truncate_at_sentence(body, 600),
+            'back': keep_full(body, 600, card_id, 'back'),
             'source': source_file,
             'tags': ['type:formula', f'formula:{slugify(title, 30).lower()}']
         })
@@ -2126,7 +1937,7 @@ def _extract_math_env(
                 "type": type_tag,
                 "id": card_id,
                 "front": front_template.format(title=title),
-                "back": truncate_at_sentence(body, back_max),
+                "back": keep_full(body, back_max, card_id, 'back'),
                 "los_id": None,
                 "source": source_file,
                 "tags": tags,
@@ -2236,7 +2047,7 @@ def extract_sixtysec(content: str, source_file: str, volume: str, chapter: str, 
             'type': 'sixtysec',
             'id': card_id,
             'front': f"60s Explain: {concept}",
-            'back': truncate_at_sentence(body, 500),
+            'back': keep_full(body, 500, card_id, 'back'),
             'source': source_file,
             'tags': ['type:sixtysec', 'type:explanation']
         })
@@ -2309,7 +2120,7 @@ def extract_drills(content: str, source_file: str, volume: str, chapter: str, se
             'type': 'drill',
             'id': card_id,
             'front': prompt,
-            'back': truncate_at_sentence(back_text, 800),
+            'back': keep_full(back_text, 800, card_id, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
             'tags': tags
@@ -2409,18 +2220,14 @@ def extract_keyconcepts(content: str, source_file: str, volume: str, chapter: st
         # Convert title to question for better recall prompting
         front_question = _title_to_question(title)
 
-        # Keep keyconcepts close to their full content — the canonical
-        # 3-part form (Core Insight + Why It Matters + When It Breaks)
-        # easily reaches 800-1000 chars for substantive concepts.
-        # Truncate at 1500 (well above the 700 card_standards.md split
-        # threshold). Cards >700 chars still get flagged by audit for
-        # split per policy, but they extract fully so they remain useful
-        # in the meantime.
+        # The canonical 3-part form (Core Insight + Why It Matters + When It
+        # Breaks) easily reaches 800-1000 chars, so the review limit is 1500,
+        # well above the 700-char split threshold in card_standards.md.
         cards.append({
             'type': 'keyconcept',
             'id': card_id,
             'front': front_question,
-            'back': truncate_at_sentence(body, 1500),
+            'back': keep_full(body, 1500, card_id, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
             'tags': tags
@@ -2459,7 +2266,7 @@ def extract_pitfalls(content: str, source_file: str, volume: str, chapter: str, 
             'type': 'pitfall',
             'id': card_id,
             'front': f"Pitfall: {title}",
-            'back': truncate_at_sentence(body, 500),
+            'back': keep_full(body, 500, card_id, 'back'),
             'source': source_file,
             'tags': ['type:pitfall', 'type:mistake']
         })
@@ -2505,7 +2312,7 @@ def extract_decisiontrees(content: str, source_file: str, volume: str, chapter: 
             'type': 'decisiontree',
             'id': card_id,
             'front': f"Decision: {title}",
-            'back': truncate_at_sentence(body, 800),
+            'back': keep_full(body, 800, card_id, 'back'),
             'source': source_file,
             'los_id': los_id.strip() if los_id else None,
             'tags': tags,
@@ -2544,7 +2351,7 @@ def extract_interviewtips(content: str, source_file: str, volume: str, chapter: 
             'type': 'interviewtip',
             'id': card_id,
             'front': f"Interview Tip: {title}",
-            'back': truncate_at_sentence(body, 400),
+            'back': keep_full(body, 400, card_id, 'back'),
             'source': source_file,
             'tags': ['type:interviewtip', 'type:strategy']
         })
@@ -2590,7 +2397,7 @@ def extract_actuarialbridges(content: str, source_file: str, volume: str, chapte
             'type': 'actuarialbridge',
             'id': card_id,
             'front': f"SOA Bridge: {title}",
-            'back': truncate_at_sentence(body, 800),
+            'back': keep_full(body, 800, card_id, 'back'),
             'interview_leverage': interview_leverage,
             'source': source_file,
             'tags': ['type:actuarialbridge', 'type:soa_mapping', 'actuarial']
@@ -2727,7 +2534,7 @@ def extract_termbi(content: str, source_file: str, volume: str, chapter: str, se
             'type': 'termbi',
             'id': card_id_1,
             'front': f"Define: {term}",
-            'back': truncate_at_sentence(definition, 400),
+            'back': keep_full(definition, 400, card_id_1, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
             'tags': tags_base + ['direction:forward']
@@ -3040,7 +2847,7 @@ def extract_starstories(content: str, source_file: str, volume: str, chapter: st
             'type': 'starstory',
             'id': card_id,
             'front': f"STAR Story: {title}",
-            'back': truncate_at_sentence(body, 800),
+            'back': keep_full(body, 800, card_id, 'back'),
             'source': source_file,
             'tags': ['type:starstory', 'type:behavioral', 'framework:star']
         })
@@ -3077,7 +2884,7 @@ def extract_paradoxes(content: str, source_file: str, volume: str, chapter: str,
             'type': 'paradox',
             'id': card_id,
             'front': f"Paradox: {title}",
-            'back': truncate_at_sentence(body, 600),
+            'back': keep_full(body, 600, card_id, 'back'),
             'source': source_file,
             'tags': ['type:paradox', 'type:tension', 'product:tradeoff']
         })
@@ -3449,8 +3256,8 @@ def extract_orderings(content: str, source_file: str, volume: str, chapter: str,
         cards.append({
             'type': 'ordering',
             'id': card_id,
-            'front': truncate_at_sentence(front, 800),
-            'back': truncate_at_sentence(back, 1000),
+            'front': keep_full(front, 800, card_id, 'front'),
+            'back': keep_full(back, 1000, card_id, 'back'),
             'los_id': los_id if los_id else None,
             'source': source_file,
             'tags': tags
@@ -3533,8 +3340,8 @@ def extract_matchings(content: str, source_file: str, volume: str, chapter: str,
         cards.append({
             'type': 'matching',
             'id': card_id,
-            'front': truncate_at_sentence(front, 800),
-            'back': truncate_at_sentence(back, 1000),
+            'front': keep_full(front, 800, card_id, 'front'),
+            'back': keep_full(back, 1000, card_id, 'back'),
             'los_id': los_id if los_id else None,
             'source': source_file,
             'tags': tags
@@ -3887,6 +3694,13 @@ def main():
         print(f"\n⚠️  Unknown problem difficulty ({len(_difficulty_warnings)}):", file=sys.stderr)
         for warning in _difficulty_warnings[:10]:
             print(f"  {warning}", file=sys.stderr)
+
+    if _long_field_warnings:
+        has_warnings = True
+        print(f"\n⚠️  Long fields, kept in full ({len(_long_field_warnings)}); consider splitting the source:",
+              file=sys.stderr)
+        for card_id, field, length, limit in _long_field_warnings:
+            print(f"  {card_id} {field}: {length} chars (limit {limit})", file=sys.stderr)
 
     if _generic_front_warnings:
         has_warnings = True

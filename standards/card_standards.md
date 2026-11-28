@@ -20,7 +20,7 @@ parameter linking the card to a learning outcome.
 | `problem` | `\begin{problem}[Title][LOS][Difficulty][Scaffolding]...\end{problem}` + solution | required | Exercises with worked solutions |
 | `vignette` | `\begin{vignette}[Title][LOS]...` | optional | Case-study judgment questions |
 | `drill` | `\begin{drill}[LOS]...\end{drill}` | optional | Quick calculation practice |
-| `interview` / `interviewcontext` | `\begin{interviewcontext}[Title][LOS]...` | optional | Interview-focused contexts |
+| `interview` / `interviewcontext` | `\begin{interviewcontext}[Title][LOS]...` | optional | Interview-focused contexts; the title becomes the front (a question is used as is, any other title is framed as one) |
 
 ### Specialized (used where pedagogically appropriate)
 
@@ -226,6 +226,11 @@ back: |
 ```
 
 ## Splitting policy
+
+The extractor never cuts a field. A field longer than its type's review limit
+(for example 400 characters for a term, 500 for a redflag) is kept in full and
+listed under "Long fields" at the end of `make cards`; shorten or split it in
+the source.
 
 Long cards degrade spaced-repetition review quality. Thresholds:
 
