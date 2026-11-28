@@ -14,9 +14,9 @@ Import-era drift left two broken command families in every consuming guide's
 
 This rewrites **only** those five command lines, in place, via targeted
 line replacement — every other line (targets, yellow, anki, comments,
-formatting) is left byte-identical. Each guide's own log artifact
-(``main`` vs ``main_digital``) is preserved; the page_count command tries both
-PDFs (``main.pdf`` first). The new commands are rendered
+formatting) is left byte-identical. The page_count and overfull commands read
+the digital build (``main_digital.*``) and fall back to ``main.*`` (gm#80), so
+they work after either build. The new commands are rendered
 through ``yaml.dump`` so escaping is always correct, and each rewritten file is
 re-parsed to assert the five commands decode to the intended shell strings.
 
@@ -43,27 +43,23 @@ from tooling import discovery, paths
 
 # ── Canonical command templates (real shell strings; {…} filled per guide) ──
 
-# Robust page count: try guide/main.pdf first, then guide/main_digital.pdf, taking the
-# first that yields a count (pdfinfo primary, mdls fallback per file). main.pdf is
-# preferred because the qa-health/dashboard flow rebuilds it fresh via `make pilot`,
-# whereas main_digital.pdf is only as fresh as the last manual `make digital` — a stale
-# leftover must NOT win over the freshly-built pilot PDF (e.g. deep_learning_jax has a
-# fresh main.pdf=47 but an older main_digital.pdf=35). This order is also consistent with
-# the G2 page_count floors, which were derived from main.pdf counts. (The fleet REPORT
-# path, aggregate.py:pdf_pages, prefers main_digital because build_one.sh rebuilds it
-# there — a different, digital-fresh context.) Trying both is what fixes the 9 guides
-# whose check pinned a main_digital.pdf that `make pilot` never builds → 'unknown' → false
-# G6 RED. NOTE: this inline form has no timeout/except guard and the mdls branch is
-# macOS-only; adequate here (macOS fleet, pdfinfo always present, guide_health caps the
-# cmd at 30s), but the fully-robust form is a tooling.validation.page_count module (see
-# the python -m tooling.validation.* pattern used by the other checks) — deferred follow-up.
+# Robust page count: try guide/main_digital.pdf first, then guide/main.pdf, taking the
+# first that yields a count (pdfinfo primary, mdls fallback per file). The digital build
+# is the one Gold's GB gate makes and aggregate.py reports; main.pdf is the single-pass
+# pilot (gm#80). A guide rebuilt only with `make pilot` after an older `make digital`
+# reports the older digital count until the next `make digital`. NOTE: this inline form
+# has no timeout/except guard and the mdls branch is macOS-only; adequate here (macOS
+# fleet, pdfinfo always present, guide_health caps the cmd at 30s), but the fully-robust
+# form is a tooling.validation.page_count module — deferred follow-up.
 PAGE_TMPL = (
     "python3 -c \"import subprocess,re,pathlib,shutil; ex=shutil.which('pdfinfo'); "
     "g=lambda f: (re.search(r'Pages:\\s*(\\d+)',subprocess.run(['pdfinfo',f],capture_output=True,text=True).stdout) "
     "if ex else re.search(r'=\\s*(\\d+)',subprocess.run(['mdls','-name','kMDItemNumberOfPages',f],capture_output=True,text=True).stdout)); "
-    "v=next((m.group(1) for f in ('guide/main.pdf','guide/main_digital.pdf') if pathlib.Path(f).exists() and (m:=g(f))), 'unknown'); "
+    "v=next((m.group(1) for f in ('guide/main_digital.pdf','guide/main.pdf') if pathlib.Path(f).exists() and (m:=g(f))), 'unknown'); "
     "print(v)\""
 )
+# The validator reads the first log that exists.
+LOGS = "guide/main_digital.log guide/main.log"
 # Overflow metric: canonical tooling validator + the CORRECT json key (overfull_50pt).
 OVERFLOW_TMPL = (
     "PYTHONPATH={rel} python3 -m tooling.validation.check_latex_warnings {log} --json 2>/dev/null "
@@ -72,8 +68,6 @@ OVERFLOW_TMPL = (
 REFS_TMPL = "PYTHONPATH={rel} python3 -m tooling.validation.check_refs guide/chapters/*.tex guide/appendices/*.tex"
 LOS_TMPL = "PYTHONPATH={rel} python3 -m tooling.validation.extract_los guide/chapters/*.tex --validate"
 PRES_TMPL = "PYTHONPATH={rel} python3 -m tooling.validation.check_latex_warnings {log} --threshold-red 5"
-
-_LOG_RE = re.compile(r"main(?:_digital)?\.log")
 
 
 def _emit(key: str, shell: str, indent: int) -> str:
@@ -85,11 +79,6 @@ def _emit(key: str, shell: str, indent: int) -> str:
     """
     esc = shell.replace("\\", "\\\\").replace('"', '\\"')
     return f'{" " * indent}{key}: "{esc}"'
-
-
-def _log_path(old: str) -> str:
-    m = _LOG_RE.search(old)
-    return "guide/" + (m.group(0) if m else "main.log")
 
 
 def rewrite(text: str, rel: str) -> tuple[str, bool]:
@@ -114,14 +103,14 @@ def rewrite(text: str, rel: str) -> tuple[str, bool]:
             if metric == "page_count":
                 new = _emit("check_cmd", PAGE_TMPL, 4)
             elif metric == "latex_overflow_visible":
-                new = _emit("check_cmd", OVERFLOW_TMPL.format(rel=rel, log=_log_path(line)), 4)
+                new = _emit("check_cmd", OVERFLOW_TMPL.format(rel=rel, log=LOGS), 4)
         elif section == "readiness_checks" and re.match(r"^    cmd:", line):
             if "check_refs" in line:
                 new = _emit("cmd", REFS_TMPL.format(rel=rel), 4)
             elif "extract_los" in line:
                 new = _emit("cmd", LOS_TMPL.format(rel=rel), 4)
             elif "check_latex_warnings" in line:
-                new = _emit("cmd", PRES_TMPL.format(rel=rel, log=_log_path(line)), 4)
+                new = _emit("cmd", PRES_TMPL.format(rel=rel, log=LOGS), 4)
 
         if new != line:
             changed = True
@@ -141,11 +130,12 @@ def _verify(new_text: str, rel: str) -> None:
     pc = (metrics.get("page_count") or {}).get("check_cmd")
     if pc is not None:
         assert "pdfinfo" in pc, "page_count not repaired (no pdfinfo)"
-        assert "main_digital.pdf" in pc and "guide/main.pdf" in pc, \
-            "page_count must try both main_digital.pdf and main.pdf"
+        assert 0 <= pc.find("guide/main_digital.pdf") < pc.find("guide/main.pdf"), \
+            "page_count must try main_digital.pdf, then main.pdf"
     ov = (metrics.get("latex_overflow_visible") or {}).get("check_cmd")
     if ov is not None:
         assert "tooling.validation.check_latex_warnings" in ov and "overfull_50pt" in ov, "overflow not repaired"
+        assert LOGS in ov, "overflow must read main_digital.log, then main.log"
 
     cmds = [m.get("check_cmd", "") for m in metrics.values()]
     cmds += [c.get("cmd", "") for c in (cfg.get("readiness_checks") or [])]

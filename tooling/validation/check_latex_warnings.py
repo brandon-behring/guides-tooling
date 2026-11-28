@@ -17,6 +17,7 @@ Skips (counted but not gated):
 Usage:
     python check_latex_warnings.py pytorch_notebook_guide.log
     python check_latex_warnings.py build.log --json --threshold-red 3
+    python check_latex_warnings.py main_digital.log main.log   # the first that exists
 """
 
 import argparse
@@ -333,7 +334,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Check LaTeX log for presentation-quality warnings"
     )
-    parser.add_argument("logfile", help="Path to LaTeX .log file")
+    parser.add_argument("logfile", nargs="+", help="Path to LaTeX .log file; of several, the first that exists is read")
     parser.add_argument(
         "--threshold-red", type=int, default=5,
         help="Fail if overfull >=50pt count exceeds N (default: 5)"
@@ -344,7 +345,11 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    results = parse_log(args.logfile)
+    logfile = next((f for f in args.logfile if Path(f).exists()), None)
+    if logfile is None:
+        print(f"Error: no log file found: {', '.join(args.logfile)}", file=sys.stderr)
+        return 1
+    results = parse_log(logfile)
 
     if args.json:
         if args.by_file:
