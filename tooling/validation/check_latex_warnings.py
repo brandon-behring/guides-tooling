@@ -43,7 +43,9 @@ OVERFULL_VBOX_RE = re.compile(r"Overfull \\vbox.*?(\d+\.?\d*)pt too high")
 TCOLORBOX_RE = re.compile(r"upper box part has become overfull")
 UNDEF_CITATION_RE = re.compile(r"Citation.*undefined", re.IGNORECASE)
 UNDEF_REF_RE = re.compile(r"Reference.*undefined", re.IGNORECASE)
-BIBER_MISSING_RE = re.compile(r"> WARN - I didn't find a database entry for '([^']*)'")
+# Biber names a dependency before the key: "... entry for crossref 'conf2026' in entry 'paper'".
+BIBER_MISSING_RE = re.compile(r"> WARN - I didn't find a database entry for (?:(?P<dep>[a-z]+) )?'(?P<key>[^']*)'")
+BCF_CITEKEY_RE = re.compile(r"<bcf:citekey[^>]*>([^<]+)</bcf:citekey>")
 MARGINPAR_RE = re.compile(r"Marginpar.*moved")
 UNDERFULL_RE = re.compile(r"Underfull \\hbox")
 AUTHORED_SOURCE_RE = re.compile(
@@ -184,15 +186,27 @@ def parse_log(logfile: str) -> dict[str, list[WarningResult]]:
 
 
 def parse_blg(logfile: str) -> list[WarningResult]:
-    """Biber's missing-entry warnings from the .blg beside ``logfile`` (none if there is no .blg)."""
+    """Biber's missing-entry warnings from the .blg beside ``logfile`` (none if there is no .blg).
+
+    A single-pass build (``make pilot``) does not run biber, so the .blg can be older than
+    the sources. A warning for a key the document no longer cites, one that is absent from
+    the .bcf this build wrote, is left out. An unreadable .blg is reported, not raised.
+    """
     blg = Path(logfile).with_suffix(".blg")
-    if not blg.exists():
+    try:
+        lines = blg.read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
         return []
-    return [
-        WarningResult(str(blg), n, str(blg), "missing_bib_entries", line.strip())
-        for n, line in enumerate(blg.read_text(encoding="utf-8", errors="replace").splitlines(), 1)
-        if BIBER_MISSING_RE.search(line)
-    ]
+    except OSError as exc:
+        return [WarningResult(str(blg), 0, str(blg), "missing_bib_entries", f"cannot read {blg}: {exc}")]
+    bcf = blg.with_suffix(".bcf")
+    cited = set(BCF_CITEKEY_RE.findall(bcf.read_text(encoding="utf-8", errors="replace"))) if bcf.is_file() else None
+    found = []
+    for n, line in enumerate(lines, 1):
+        m = BIBER_MISSING_RE.search(line)
+        if m and (cited is None or m.group("dep") or m.group("key") in cited):
+            found.append(WarningResult(str(blg), n, str(blg), "missing_bib_entries", line.strip()))
+    return found
 
 
 def check_gates(results: dict[str, list[WarningResult]], threshold_red: int) -> bool:
@@ -334,7 +348,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Check LaTeX log for presentation-quality warnings"
     )
-    parser.add_argument("logfile", nargs="+", help="Path to LaTeX .log file; of several, the first that exists is read")
+    parser.add_argument("logfile", nargs="+",
+                        help="Path to LaTeX .log file; of several, the newest that exists is read (the first, on a tie)")
     parser.add_argument(
         "--threshold-red", type=int, default=5,
         help="Fail if overfull >=50pt count exceeds N (default: 5)"
@@ -345,7 +360,9 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    logfile = next((f for f in args.logfile if Path(f).exists()), None)
+    # The newest log describes the sources as they are: after `make pilot`, an older
+    # main_digital.log would otherwise report an earlier state of the guide.
+    logfile = max((f for f in args.logfile if Path(f).is_file()), key=lambda f: Path(f).stat().st_mtime, default=None)
     if logfile is None:
         print(f"Error: no log file found: {', '.join(args.logfile)}", file=sys.stderr)
         return 1

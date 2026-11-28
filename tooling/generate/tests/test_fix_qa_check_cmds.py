@@ -1,4 +1,5 @@
 """fix_qa_check_cmds: page-count and overfull checks read main_digital.*, then main.* (gm#80)."""
+import os
 import shutil
 import subprocess
 import sys
@@ -68,14 +69,22 @@ def test_new_commands_pass_vetting():
     assert [vet_check_cmd(c) for c in cmds] == [None] * len(cmds)
 
 
+def _older(path, seconds: int) -> None:
+    then = path.stat().st_mtime - seconds
+    os.utime(path, (then, then))
+
+
 @pytest.mark.skipif(not shutil.which("pdfinfo"), reason="pdfinfo not installed")
-@pytest.mark.parametrize("present, expected", [
-    (("main_digital", "main"), "2"), (("main",), "1"), (("main_digital",), "2"), ((), "unknown")])
-def test_page_count_prefers_the_digital_pdf(tmp_path, present, expected):
+@pytest.mark.parametrize("present, stale, expected", [
+    (("main_digital", "main"), "main", "2"), (("main_digital", "main"), "main_digital", "1"),
+    (("main",), None, "1"), (("main_digital",), None, "2"), ((), None, "unknown")])
+def test_page_count_reads_the_newer_pdf(tmp_path, present, stale, expected):
     pages = {"main": 1, "main_digital": 2}
     (tmp_path / "guide").mkdir()
     for stem in present:
         (tmp_path / "guide" / f"{stem}.pdf").write_bytes(_pdf(pages[stem]))
+    if stale:
+        _older(tmp_path / "guide" / f"{stale}.pdf", 60)
     out = subprocess.run(fx.PAGE_TMPL, shell=True, cwd=tmp_path, capture_output=True, text=True)
     assert out.stdout.strip() == expected, out.stderr
 
@@ -94,11 +103,14 @@ def _pdf(pages: int) -> bytes:
     return body + f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
 
 
-@pytest.mark.parametrize("present, overfull", [(("main_digital", "main"), 1), (("main",), 0)])
-def test_overfull_check_prefers_the_digital_log(tmp_path, present, overfull):
+@pytest.mark.parametrize("present, stale, overfull", [
+    (("main_digital", "main"), "main", 1), (("main_digital", "main"), "main_digital", 0), (("main",), None, 0)])
+def test_overfull_check_reads_the_newer_log(tmp_path, present, stale, overfull):
     text = {"main": "clean\n", "main_digital": "Overfull \\hbox (60.0pt too wide) in paragraph\n"}
     for stem in present:
         (tmp_path / f"{stem}.log").write_text(text[stem])
+    if stale:
+        _older(tmp_path / f"{stale}.log", 60)
     args = [sys.executable, "-m", "tooling.validation.check_latex_warnings", str(tmp_path / "main_digital.log"),
             str(tmp_path / "main.log"), "--json"]
     out = subprocess.run(args, capture_output=True, text=True)

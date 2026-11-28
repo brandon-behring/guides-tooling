@@ -175,7 +175,7 @@ def _norm_words(body: str) -> list[str]:
     return [w for w in s.split() if len(w) > 1]
 
 
-def _answer_key_offsets(content: str) -> set[int]:
+def answer_key_offsets(content: str) -> set[int]:
     """Start offsets of answer-key items (shown here as ``\\item[LOS]``).
 
     A true answer key is an ``\\item[LOS]`` inside a box's Answers enumerate whose
@@ -212,7 +212,7 @@ def _guide_items(
             if unreadable is not None:
                 unreadable.append(tex.name)
             continue
-        answer_keys = _answer_key_offsets(content)
+        answer_keys = answer_key_offsets(content)
         for item in iter_checkpoint_items(content):
             if item.start in answer_keys:
                 continue  # a positional answer key, not a prompt

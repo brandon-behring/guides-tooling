@@ -163,8 +163,20 @@ _BRACKET_LOS_RE = re.compile(r"\s*\[\s*(" + _LOS_ID + r")\s*\]")
 _ITEM_TOKEN_RE = re.compile(
     r"\\(begin|end)\s*\{[^{}]*\}|\\item\b|" + CHECKPOINT_HFILL_TAG_RE.pattern
 )
-# A comment runs from an unescaped % to the end of its line.
-_COMMENT_RE = re.compile(r"(?m)(?<!\\)%.*$")
+# A comment runs from an unescaped % to the end of its line; in ``\\\\%`` the backslashes
+# are a line break and the % is not escaped.
+_COMMENT_RE = re.compile(r"(?m)(?<!\\)((?:\\\\)*)%.*$")
+_VERBATIM_RE = re.compile(r"\\begin\{(verbatim\*?|lstlisting|minted)\}.*?\\end\{\1\}", re.DOTALL)
+
+
+def _blank(m: re.Match) -> str:
+    return re.sub(r"[^\n]", " ", m.group(0))
+
+
+def mask_dead_text(content: str) -> str:
+    """``content`` with comments and verbatim listings blanked, every offset and line kept."""
+    live = _COMMENT_RE.sub(lambda m: m.group(1) + " " * (len(m.group(0)) - len(m.group(1))), content)
+    return _VERBATIM_RE.sub(_blank, live)
 
 
 class CheckpointItem(NamedTuple):
@@ -183,8 +195,8 @@ def iter_checkpoint_items(content: str) -> list[CheckpointItem]:
     after the tag, and never borrows a neighbour's words. A tag belongs to the
     innermost item open where it stands. The body leaves out the tag and comments.
     """
-    # Commented-out text is not an item and not words; blanking keeps every offset.
-    live = _COMMENT_RE.sub(lambda m: " " * len(m.group(0)), content)
+    # Commented-out text and listings are not items and not words; blanking keeps every offset.
+    live = mask_dead_text(content)
     found: list[list] = []            # [start, body_start, end, los]
     open_at: dict[int, list] = {}     # environment depth -> the item open in it
     depth = 0
@@ -530,6 +542,8 @@ STUB_MAX_WORDS = 10
 STUB_MIN_MODULES = 3
 STUB_MIN_FRAME_WORDS = 3
 _TITLE_SLOT = "\0"
+_WORD_EDGE_RE = re.compile(r"^(?:(?![+#])[\W_])+|(?:(?![+#])[\W_])+$")
+_MODULE_KEY_RE = re.compile(r"(?:^|_)(m\d+)(?=_|$)")
 _MODULE_TITLE_RE = re.compile(
     r"\\moduleheader\s*\{[^{}]*\}\s*\{((?:[^{}]|\{[^{}]*\})*)\}"
     r"|\\chapter\*?\s*(?:\[[^\]]*\])?\s*\{((?:[^{}]|\{[^{}]*\})*)\}"
@@ -548,49 +562,57 @@ class CheckpointStubs(NamedTuple):
 def checkpoint_words(body: str) -> list[str]:
     r"""The words of a checkpoint item, lower-cased, as G1 counts and compares them.
 
-    Macro names and their [..] options go, {..} contents stay; ``~`` separates words;
-    a word is any token with a letter or digit, so "a" and "3" count and a bare "?"
-    or "--" does not. Punctuation at a word's edges is dropped.
+    Macro names, their [..] options and environment names go, {..} contents stay; ``~``
+    separates words; a word is any token with a letter or digit, so "a" and "3" count
+    and a bare "?" or "--" does not. Punctuation at a word's edges is dropped, except
+    ``+`` and ``#``, which tell C, C++ and C# apart.
     """
-    text = re.sub(r"\\([_&%#$])", r"\1", body.replace("~", " "))
+    text = re.sub(r"\\(?:begin|end)\s*\{[^{}]*\}(?:\[[^\]]*\])?", " ", body.replace("~", " "))
+    text = re.sub(r"\\([_&%#$])", r"\1", text)
     text = re.sub(r"\\[a-zA-Z]+\*?(\[[^\]]*\])?", " ", text)
     text = re.sub(r"[{}]", " ", text).lower()
-    words = (re.sub(r"^[\W_]+|[\W_]+$", "", w) for w in text.split())
-    return [w for w in words if w]
+    words = (_WORD_EDGE_RE.sub("", w) for w in text.split())
+    return [w for w in words if re.search(r"[^\W_]", w)]
 
 
 def _module_titles(content: str, stem: str) -> list[list[str]]:
     """The module's title as words: from its header, and from its file name."""
     titles = [checkpoint_words(_FILE_TITLE_RE.match(stem).group(1).replace("_", " "))]
-    m = _MODULE_TITLE_RE.search(content)
+    m = _MODULE_TITLE_RE.search(mask_dead_text(content))
     if m:
         titles.append(checkpoint_words(m.group(1) or m.group(2) or ""))
     return sorted((t for t in titles if t), key=len, reverse=True)
 
 
-def _title_frame(words: list[str], titles: list[list[str]]) -> tuple[str, ...] | None:
-    """``words`` with the module title cut out, or None when the title is not in it or
-    fewer than STUB_MIN_FRAME_WORDS other words remain: "What is <title>?" asked in
-    every module is thin, but its answer differs, so it is left alone. The shortest
-    frame in the fleet's filler was three words ("What tools support <title>?")."""
+def _title_frames(words: list[str], titles: list[list[str]]) -> set[tuple[str, ...]]:
+    """``words`` with the module title cut out, once for each place the title stands. A frame
+    with fewer than STUB_MIN_FRAME_WORDS other words is left out: "What is <title>?" asked in
+    every module is thin, but its answer differs. The shortest frame in the fleet's filler
+    was three words ("What tools support <title>?")."""
+    frames = set()
     for title in titles:
         n = len(title)
         for i in range(len(words) - n + 1):
-            if words[i:i + n] == title:
-                frame = (*words[:i], _TITLE_SLOT, *words[i + n:])
-                return frame if len(frame) > STUB_MIN_FRAME_WORDS else None
-    return None
+            if words[i:i + n] == title and len(words) - n >= STUB_MIN_FRAME_WORDS:
+                frames.add((*words[:i], _TITLE_SLOT, *words[i + n:]))
+    return frames
 
 
 def checkpoint_stubs(chapters_dir: Path) -> CheckpointStubs:
-    """Count a guide's checkpoint items and name its stubs.
+    """Count a guide's checkpoint prompts and name its stubs.
 
-    An unreadable chapter is returned by NAME in ``unreadable`` rather than skipped:
-    a skipped file under-counts and lets "0 stubs" pass on content it never saw
-    (gt#33 row 8).
+    Answer-key items (the ``Answers:`` list that repeats each LOS tag) are not prompts
+    and are left out, as in audit_checkpoint_originality. A module is a chapter file,
+    or all the files that share an ``mN`` token. An unreadable chapter is returned by
+    NAME in ``unreadable`` rather than skipped: a skipped file under-counts and lets
+    "0 stubs" pass on content it never saw (gt#33 row 8).
     """
+    # Imported here: that module imports this one.
+    from tooling.audits.guide.audit_checkpoint_originality import answer_key_offsets
+
     unreadable: list[str] = []
-    items: list[tuple[str, str, str, tuple[str, ...], tuple[str, ...] | None]] = []
+    items: list[tuple[str, str, str, str, list[tuple[str, ...]]]] = []  # file, module, LOS, text, keys
+    short_keys: list[bool] = []
     if not chapters_dir.exists():
         return CheckpointStubs(0, 0, [], [])
     for tex in sorted(chapters_dir.glob("*.tex")):
@@ -599,26 +621,25 @@ def checkpoint_stubs(chapters_dir: Path) -> CheckpointStubs:
             unreadable.append(tex.name)
             continue
         titles = _module_titles(content, tex.stem)
+        module = (_MODULE_KEY_RE.search(tex.stem) or [None, tex.stem])[1]
+        answers = answer_key_offsets(content)
         for item in iter_checkpoint_items(content):
+            if item.start in answers:
+                continue
             words = checkpoint_words(item.body)
-            items.append((tex.name, item.los, " ".join(item.body.split()), tuple(words),
-                          _title_frame(words, titles)))
+            items.append((tex.name, module, item.los, " ".join(item.body.split()),
+                          [tuple(words), *sorted(_title_frames(words, titles))]))
+            short_keys.append(len(words) < STUB_MAX_WORDS)
     # Texts are counted over every item, long ones too: a frame whose title is long
     # in most modules is still the same sentence in the module where it comes out short.
     modules: dict[tuple[str, ...], set[str]] = {}
-    for name, _los, _text, words, frame in items:
-        for key in (words, frame):
+    for _name, module, _los, _text, keys in items:
+        for key in keys:
             if key:
-                modules.setdefault(key, set()).add(name)
-    short = stubs = 0
-    named: list[tuple[str, str, str]] = []
-    for name, los, text, words, frame in items:
-        if len(words) >= STUB_MAX_WORDS:
-            continue
-        short += 1
-        if any(key and len(modules[key]) >= STUB_MIN_MODULES for key in (words, frame)):
-            named.append((name, los, text))
-    return CheckpointStubs(len(items), short, named, unreadable)
+                modules.setdefault(key, set()).add(module)
+    named = [(name, los, text) for (name, _module, los, text, keys), short in zip(items, short_keys)
+             if short and any(key and len(modules[key]) >= STUB_MIN_MODULES for key in keys)]
+    return CheckpointStubs(len(items), sum(short_keys), named, unreadable)
 
 
 def count_stub_checkpoint_items(chapters_dir: Path) -> tuple[int, int, list[str]]:
@@ -1125,7 +1146,7 @@ _UNDEF_CITE_RE = re.compile(
 _BIBER_ERR_RE = re.compile(r"> (?:ERROR|FATAL) -")
 # A cite key with no bib entry: "WARN - I didn't find a database entry for 'x' (section 0)".
 # The page prints the bare key; gt T5.
-_BIBER_MISSING_RE = re.compile(r"> WARN - I didn't find a database entry for '(?P<key>[^']*)'")
+_BIBER_MISSING_RE = re.compile(r"> WARN - I didn't find a database entry for (?:[a-z]+ )?'(?P<key>[^']*)'")
 # Case-insensitive: biber capitalizes the first word of some messages
 # ("WARN - Skipping entry ..."), and a dropped entry is a dropped entry.
 _BIBER_SKIP_RE = re.compile(r"> WARN - (?P<msg>[^\n]*\bskipping\b[^\n]*)", re.IGNORECASE)

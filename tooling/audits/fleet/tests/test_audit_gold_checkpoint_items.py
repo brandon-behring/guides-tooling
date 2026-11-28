@@ -174,3 +174,57 @@ def test_distinct_short_questions_in_every_module_are_not_stubs(tmp_path):
             "02_b.tex": _module("Caches", "When is a write-through cache the right choice?"),
             "03_c.tex": _module("Locks", "When is a spin lock the right lock?")}
     assert _guide(tmp_path, mods).stubs == []
+
+
+# --- found by the Codex review of this rule, 2026-11-28 --------------------------------------
+
+def test_a_line_break_before_a_percent_does_not_hide_the_comment():
+    body = r"\item[TA-1.1] Why does it fail? \\% \item[TA-1.2] What are common mistakes?" "\n" r"\end{enumerate}"
+    assert [i.los for i in iter_checkpoint_items(body)] == ["TA-1.1"]
+
+
+def test_items_shown_in_a_listing_are_not_items():
+    body = (r"\begin{verbatim}" "\n" r"\item[TA-1.2] What are common mistakes?" "\n" r"\end{verbatim}" "\n"
+            rf"\begin{{enumerate}} \item[TA-1.1] {LONG} \end{{enumerate}}")
+    assert [i.los for i in iter_checkpoint_items(body)] == ["TA-1.1"]
+
+
+def test_environment_names_are_not_words():
+    body = r"Explain this. \begin{itemize}[nosep]\item Describe a failure and suggest one mitigation.\end{itemize}"
+    assert len(checkpoint_words(body)) == 9
+
+
+def test_c_cpp_and_csharp_are_different_words(tmp_path):
+    mods = {f"0{n}_m{n}.tex": _module(t, rf"How do you specify a type in \texttt{{{lang}}}?")
+            for n, (t, lang) in enumerate([("One", "C"), ("Two", "C++"), ("Three", r"C\#")], 1)}
+    found = _guide(tmp_path, mods)
+    assert found.short == 3 and found.stubs == []
+
+
+def test_answer_key_items_are_not_prompts(tmp_path):
+    def box(n: int, title: str) -> str:
+        return (rf"\moduleheader{{M{n}}}{{{title}}}{{x}}" "\n" r"\begin{checkpointbox}\begin{enumerate}" "\n"
+                rf"\item {LONG} in {title}? \hfill\textit{{(TA-{n}.1)}}" "\n" r"\end{enumerate}" "\n"
+                r"\textbf{Answers:}\begin{enumerate}" "\n"
+                rf"\item No, because the operation is not atomic. \hfill\textit{{(TA-{n}.1)}}" "\n"
+                r"\end{enumerate}\end{checkpointbox}")
+    found = _guide(tmp_path, {f"0{n}_m{n}.tex": box(n, t) for n, t in enumerate(["Queues", "Caches", "Locks"], 1)})
+    assert (found.total, found.short, found.stubs) == (3, 0, [])
+
+
+def test_two_files_of_one_module_are_one_module(tmp_path):
+    mods = {name: _module("T", "Describe one real-world application.")
+            for name in ("01_m1_intro.tex", "02_m1_examples.tex", "03_m2_review.tex")}
+    assert _guide(tmp_path, mods).stubs == []
+
+
+def test_a_title_that_also_appears_in_the_frame_still_matches(tmp_path):
+    mods = {f"0{n}_m{n}.tex": _module(t, f"What tools support caching in {t.lower()}?")
+            for n, t in enumerate(["Caching", "Queues", "Locks"], 1)}
+    assert len(_guide(tmp_path, mods).stubs) == 3
+
+
+def test_a_commented_out_header_is_not_the_title(tmp_path):
+    mods = {f"0{n}_m{n}.tex": r"% \moduleheader{M0}{Old Title}{x}" "\n" + _module(t, f"What tools support {t.lower()}?")
+            for n, t in enumerate(["Caching", "Queues", "Locks"], 1)}
+    assert len(_guide(tmp_path, mods).stubs) == 3

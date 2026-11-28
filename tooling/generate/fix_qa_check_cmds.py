@@ -15,8 +15,8 @@ Import-era drift left two broken command families in every consuming guide's
 This rewrites **only** those five command lines, in place, via targeted
 line replacement — every other line (targets, yellow, anki, comments,
 formatting) is left byte-identical. The page_count and overfull commands read
-the digital build (``main_digital.*``) and fall back to ``main.*`` (gm#80), so
-they work after either build. The new commands are rendered
+whichever of the digital build (``main_digital.*``) and ``main.*`` is newer (gm#80),
+so they work after either build and describe the latest one. The new commands are rendered
 through ``yaml.dump`` so escaping is always correct, and each rewritten file is
 re-parsed to assert the five commands decode to the intended shell strings.
 
@@ -43,11 +43,11 @@ from tooling import discovery, paths
 
 # ── Canonical command templates (real shell strings; {…} filled per guide) ──
 
-# Robust page count: try guide/main_digital.pdf first, then guide/main.pdf, taking the
-# first that yields a count (pdfinfo primary, mdls fallback per file). The digital build
-# is the one Gold's GB gate makes and aggregate.py reports; main.pdf is the single-pass
-# pilot (gm#80). A guide rebuilt only with `make pilot` after an older `make digital`
-# reports the older digital count until the next `make digital`. NOTE: this inline form
+# Robust page count: of guide/main_digital.pdf and guide/main.pdf, the newer one that
+# yields a count (pdfinfo primary, mdls fallback per file); the digital one on a tie. The
+# digital build is the one Gold's GB gate makes and aggregate.py reports; main.pdf is the
+# single-pass pilot (gm#80). Newest wins so that a `make pilot` after an older
+# `make digital` reports the guide as it now is. NOTE: this inline form
 # has no timeout/except guard and the mdls branch is macOS-only; adequate here (macOS
 # fleet, pdfinfo always present, guide_health caps the cmd at 30s), but the fully-robust
 # form is a tooling.validation.page_count module — deferred follow-up.
@@ -55,10 +55,11 @@ PAGE_TMPL = (
     "python3 -c \"import subprocess,re,pathlib,shutil; ex=shutil.which('pdfinfo'); "
     "g=lambda f: (re.search(r'Pages:\\s*(\\d+)',subprocess.run(['pdfinfo',f],capture_output=True,text=True).stdout) "
     "if ex else re.search(r'=\\s*(\\d+)',subprocess.run(['mdls','-name','kMDItemNumberOfPages',f],capture_output=True,text=True).stdout)); "
-    "v=next((m.group(1) for f in ('guide/main_digital.pdf','guide/main.pdf') if pathlib.Path(f).exists() and (m:=g(f))), 'unknown'); "
+    "fs=sorted((f for f in ('guide/main_digital.pdf','guide/main.pdf') if pathlib.Path(f).exists()), key=lambda f: -pathlib.Path(f).stat().st_mtime); "
+    "v=next((m.group(1) for f in fs if (m:=g(f))), 'unknown'); "
     "print(v)\""
 )
-# The validator reads the first log that exists.
+# The validator reads the newest log that exists.
 LOGS = "guide/main_digital.log guide/main.log"
 # Overflow metric: canonical tooling validator + the CORRECT json key (overfull_50pt).
 OVERFLOW_TMPL = (

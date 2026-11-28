@@ -94,3 +94,10 @@ def test_gb_fails_on_missing_entry_warn(tmp_path, monkeypatch):
     g = check_gate_build(_buildable_guide(tmp_path))
     assert not g.passed
     assert "1 cite key(s) with no bib entry in .blg; e.g. 'nakano2021webgpt'" in g.detail
+
+
+def test_gb_fails_on_a_missing_crossref_entry(tmp_path, monkeypatch):
+    blg = "[1] Biber.pm:1> WARN - I didn't find a database entry for crossref 'conf2026' in entry 'paper' - ignoring\n"
+    _stub_make(monkeypatch, {"main_digital.log": "", "main_digital.blg": blg})
+    g = check_gate_build(_buildable_guide(tmp_path))
+    assert not g.passed and "'conf2026'" in g.detail

@@ -145,3 +145,30 @@ def test_latex_benign_or_absent_blg_passes(tmp_path):
     (tmp_path / "b.blg").write_text("[1] Biber.pm:1> WARN - Name in key 'x' is empty\n")
     r = _run(CHECK_LATEX, tmp_path / "b.log", "--json")
     assert r.returncode == 0 and json.loads(r.stdout)["missing_bib_entries"] == 0
+
+
+CROSSREF_ENTRY = "[1] Biber.pm:1> WARN - I didn't find a database entry for crossref 'conf2026' in entry 'paper' - ignoring (section 0)\n"
+
+
+def test_latex_missing_crossref_entry_fails(tmp_path):
+    (tmp_path / "b.log").write_text("all good\n")
+    (tmp_path / "b.blg").write_text(CROSSREF_ENTRY)
+    (tmp_path / "b.bcf").write_text("<bcf:citekey order=\"1\">paper</bcf:citekey>\n")  # the crossref is not a cite key
+    assert json.loads(_run(CHECK_LATEX, tmp_path / "b.log", "--json").stdout)["missing_bib_entries"] == 1
+
+
+def test_latex_blg_warning_for_a_key_no_longer_cited_is_stale(tmp_path):
+    (tmp_path / "b.log").write_text("all good\n")
+    (tmp_path / "b.blg").write_text(MISSING_ENTRY)
+    (tmp_path / "b.bcf").write_text("<bcf:citekey order=\"1\" intorder=\"1\">other2020key</bcf:citekey>\n")
+    r = _run(CHECK_LATEX, tmp_path / "b.log", "--json")
+    assert r.returncode == 0 and json.loads(r.stdout)["missing_bib_entries"] == 0
+    (tmp_path / "b.bcf").write_text("<bcf:citekey order=\"1\" intorder=\"1\">nakano2021webgpt</bcf:citekey>\n")
+    assert json.loads(_run(CHECK_LATEX, tmp_path / "b.log", "--json").stdout)["missing_bib_entries"] == 1
+
+
+def test_latex_unreadable_blg_is_reported_not_raised(tmp_path):
+    (tmp_path / "b.log").write_text("all good\n")
+    (tmp_path / "b.blg").mkdir()
+    r = _run(CHECK_LATEX, tmp_path / "b.log", "--json")
+    assert r.returncode == 1 and "Traceback" not in r.stderr and json.loads(r.stdout)["missing_bib_entries"] == 1
