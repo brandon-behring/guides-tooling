@@ -11,7 +11,8 @@ waiver parsing, and the G5 scaffold/TBV/word/citation checks); the gate logic
 is brought up to the 7-gate Gold definition in
 ``tooling/standards/tier_model.md``:
 
-  G1  retrieval coverage (100%) + zero checkpoint stubs.
+  G1  retrieval coverage (100%) + zero checkpoint stubs (short items whose text is
+      boilerplate across three or more modules; see ``checkpoint_stubs``).
   G2  **13**-audit clean: the twelve binary audits emit no failure, AND
       ``back_content`` reports zero CRITICAL and zero HIGH (MEDIUM/INFO advisory).
   G3  built per-chapter decks (>= max(2, chapters-1)) + a complete deck + an
@@ -147,16 +148,23 @@ FAIL_RE = re.compile(r"^FAIL\b", re.MULTILINE)
 # non-zero), not a scope skip.
 NOT_FOUND_RE = re.compile(r"Error: guide.*not found|No guides found")
 CROSSREF_RE = re.compile(r"\\crossrefmargin\{")
+# The bracket form as one regex. G1 no longer reads it (iter_checkpoint_items does both forms);
+# audit_checkpoint_bloom_verbs still imports it.
 CHECKPOINT_ITEM_RE = re.compile(
     r"\\item\[([A-Z][A-Z0-9-]*-[\d.]+)\](.*?)(?=\\item\[|\\end\{)", re.DOTALL
 )
 
+_LOS_ID = r"[A-Z][A-Z0-9-]*-\d[\d.]*"
 # The other checkpoint form: ``\item Question text \hfill\textit{(LOS-1.2)}``.
 CHECKPOINT_HFILL_TAG_RE = re.compile(
-    r"\\hfill\s*\\textit\s*\{\s*\(\s*([A-Z][A-Z0-9-]*-\d[\d.]*)[^)]*\)\s*\}"
+    r"\\hfill\s*\\textit\s*\{\s*\(\s*(" + _LOS_ID + r")[^)]*\)\s*\}"
 )
-_PLAIN_ITEM_RE = re.compile(r"\\item\b(?!\s*\[)")
-_COMMENT_LINE_RE = re.compile(r"(?m)^[ \t]*%.*$")
+_BRACKET_LOS_RE = re.compile(r"\s*\[\s*(" + _LOS_ID + r")\s*\]")
+_ITEM_TOKEN_RE = re.compile(
+    r"\\(begin|end)\s*\{[^{}]*\}|\\item\b|" + CHECKPOINT_HFILL_TAG_RE.pattern
+)
+# A comment runs from an unescaped % to the end of its line.
+_COMMENT_RE = re.compile(r"(?m)(?<!\\)%.*$")
 
 
 class CheckpointItem(NamedTuple):
@@ -170,25 +178,42 @@ def iter_checkpoint_items(content: str) -> list[CheckpointItem]:
     r"""Every LOS-tagged checkpoint item, in file order.
 
     Two forms: ``\item[LOS-1.2] body`` and ``\item body \hfill\textit{(LOS-1.2)}``.
-    The body never includes the tag. An ``\item[LOS]`` body ends where an item of
-    the second form begins, so a short item cannot borrow its neighbour's words.
+    An item runs from its ``\item`` to the next ``\item`` of the same list or to that
+    list's ``\end``, so its body keeps a nested list or equation, written before or
+    after the tag, and never borrows a neighbour's words. A tag belongs to the
+    innermost item open where it stands. The body leaves out the tag and comments.
     """
-    items: list[CheckpointItem] = []
-    # A commented-out item is not an item; blanking keeps every offset.
-    live = _COMMENT_LINE_RE.sub(lambda m: " " * len(m.group(0)), content)
-    prev_end = 0
-    for tag in CHECKPOINT_HFILL_TAG_RE.finditer(live):
-        openers = list(_PLAIN_ITEM_RE.finditer(live, prev_end, tag.start()))
-        if openers and openers[-1].start() > live.rfind("\\item[", prev_end, tag.start()):
-            m = openers[-1]
-            items.append(CheckpointItem(m.start(), tag.group(1), live[m.end():tag.start()]))
-        prev_end = tag.end()
-    starts = [i.start for i in items]
-    for m in CHECKPOINT_ITEM_RE.finditer(content):
-        end = min([s for s in starts if m.start() < s < m.end()], default=m.end())
-        body = CHECKPOINT_HFILL_TAG_RE.sub(" ", content[m.start(2):end])
-        items.append(CheckpointItem(m.start(), m.group(1), body))
-    return sorted(items)
+    # Commented-out text is not an item and not words; blanking keeps every offset.
+    live = _COMMENT_RE.sub(lambda m: " " * len(m.group(0)), content)
+    found: list[list] = []            # [start, body_start, end, los]
+    open_at: dict[int, list] = {}     # environment depth -> the item open in it
+    depth = 0
+
+    def close(d: int, end: int) -> None:
+        item = open_at.pop(d, None)
+        if item is not None:
+            item[2] = end
+
+    for tok in _ITEM_TOKEN_RE.finditer(live):
+        if tok.group(1) == "begin":
+            depth += 1
+        elif tok.group(1) == "end":
+            close(depth, tok.start())
+            depth -= 1
+        elif tok.group(2):            # a \hfill tag
+            if open_at and open_at[max(open_at)][3] is None:
+                open_at[max(open_at)][3] = tok.group(2)
+        else:                         # \item
+            close(depth, tok.start())
+            bracket = _BRACKET_LOS_RE.match(live, tok.end())
+            item = [tok.start(), bracket.end() if bracket else tok.end(), len(live),
+                    bracket.group(1) if bracket else None]
+            open_at[depth] = item
+            found.append(item)
+    return [
+        CheckpointItem(start, los, CHECKPOINT_HFILL_TAG_RE.sub(" ", live[body_start:end]))
+        for start, body_start, end, los in found if los
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -496,34 +521,110 @@ class HonestReport:
 # Gate 1 -- retrieval coverage + checkpoint stubs.
 # ---------------------------------------------------------------------------
 
-def count_stub_checkpoint_items(chapters_dir: Path) -> tuple[int, int, list[str]]:
-    """(total, stubs, unreadable) where a stub is a checkpoint item with <10 words of body.
+# A checkpoint item is a stub when it is short AND its text is boilerplate: the same
+# sentence, or the same sentence with the module's title pasted in, in STUB_MIN_MODULES
+# or more modules of the guide. A short question asked once is not a stub (owner
+# ruling 2026-11-28: of 787 items under 10 words in the fleet, about 350 were specific
+# questions and the rest were filler of these two kinds).
+STUB_MAX_WORDS = 10
+STUB_MIN_MODULES = 3
+STUB_MIN_FRAME_WORDS = 3
+_TITLE_SLOT = "\0"
+_MODULE_TITLE_RE = re.compile(
+    r"\\moduleheader\s*\{[^{}]*\}\s*\{((?:[^{}]|\{[^{}]*\})*)\}"
+    r"|\\chapter\*?\s*(?:\[[^\]]*\])?\s*\{((?:[^{}]|\{[^{}]*\})*)\}"
+)
+_FILE_TITLE_RE = re.compile(r"^(?:\d+_)?(?:m\d+_)?(.*)$")
+
+
+class CheckpointStubs(NamedTuple):
+    """What G1 found in a guide's checkpoint items."""
+    total: int
+    short: int                             # items under STUB_MAX_WORDS words
+    stubs: list[tuple[str, str, str]]      # (chapter file, LOS id, text) per stub
+    unreadable: list[str]
+
+
+def checkpoint_words(body: str) -> list[str]:
+    r"""The words of a checkpoint item, lower-cased, as G1 counts and compares them.
+
+    Macro names and their [..] options go, {..} contents stay; ``~`` separates words;
+    a word is any token with a letter or digit, so "a" and "3" count and a bare "?"
+    or "--" does not. Punctuation at a word's edges is dropped.
+    """
+    text = re.sub(r"\\([_&%#$])", r"\1", body.replace("~", " "))
+    text = re.sub(r"\\[a-zA-Z]+\*?(\[[^\]]*\])?", " ", text)
+    text = re.sub(r"[{}]", " ", text).lower()
+    words = (re.sub(r"^[\W_]+|[\W_]+$", "", w) for w in text.split())
+    return [w for w in words if w]
+
+
+def _module_titles(content: str, stem: str) -> list[list[str]]:
+    """The module's title as words: from its header, and from its file name."""
+    titles = [checkpoint_words(_FILE_TITLE_RE.match(stem).group(1).replace("_", " "))]
+    m = _MODULE_TITLE_RE.search(content)
+    if m:
+        titles.append(checkpoint_words(m.group(1) or m.group(2) or ""))
+    return sorted((t for t in titles if t), key=len, reverse=True)
+
+
+def _title_frame(words: list[str], titles: list[list[str]]) -> tuple[str, ...] | None:
+    """``words`` with the module title cut out, or None when the title is not in it or
+    fewer than STUB_MIN_FRAME_WORDS other words remain: "What is <title>?" asked in
+    every module is thin, but its answer differs, so it is left alone. The shortest
+    frame in the fleet's filler was three words ("What tools support <title>?")."""
+    for title in titles:
+        n = len(title)
+        for i in range(len(words) - n + 1):
+            if words[i:i + n] == title:
+                frame = (*words[:i], _TITLE_SLOT, *words[i + n:])
+                return frame if len(frame) > STUB_MIN_FRAME_WORDS else None
+    return None
+
+
+def checkpoint_stubs(chapters_dir: Path) -> CheckpointStubs:
+    """Count a guide's checkpoint items and name its stubs.
 
     An unreadable chapter is returned by NAME in ``unreadable`` rather than skipped:
-    a skipped file under-counts both numbers and lets ``stubs == 0`` pass the gate
-    on content it never saw (gt#33 row 8).
+    a skipped file under-counts and lets "0 stubs" pass on content it never saw
+    (gt#33 row 8).
     """
-    total = stubs = 0
     unreadable: list[str] = []
+    items: list[tuple[str, str, str, tuple[str, ...], tuple[str, ...] | None]] = []
     if not chapters_dir.exists():
-        return 0, 0, []
+        return CheckpointStubs(0, 0, [], [])
     for tex in sorted(chapters_dir.glob("*.tex")):
         content = read_text_or_warn("audit_gold.G1", tex)
         if content is None:
             unreadable.append(tex.name)
             continue
+        titles = _module_titles(content, tex.stem)
         for item in iter_checkpoint_items(content):
-            total += 1
-            body = item.body.strip()
-            # Strip macro NAMES + optional [..] args but keep {...} arg contents
-            # (so prose inside \textbf{...}/\emph{...} still counts); the next
-            # pass removes the braces, leaving the words.
-            stripped = re.sub(r"\\[a-zA-Z]+\*?(\[[^\]]*\])?", " ", body)
-            stripped = re.sub(r"[{}]", " ", stripped)
-            words = [w for w in stripped.split() if len(w) > 1]
-            if len(words) < 10:
-                stubs += 1
-    return total, stubs, unreadable
+            words = checkpoint_words(item.body)
+            items.append((tex.name, item.los, " ".join(item.body.split()), tuple(words),
+                          _title_frame(words, titles)))
+    # Texts are counted over every item, long ones too: a frame whose title is long
+    # in most modules is still the same sentence in the module where it comes out short.
+    modules: dict[tuple[str, ...], set[str]] = {}
+    for name, _los, _text, words, frame in items:
+        for key in (words, frame):
+            if key:
+                modules.setdefault(key, set()).add(name)
+    short = stubs = 0
+    named: list[tuple[str, str, str]] = []
+    for name, los, text, words, frame in items:
+        if len(words) >= STUB_MAX_WORDS:
+            continue
+        short += 1
+        if any(key and len(modules[key]) >= STUB_MIN_MODULES for key in (words, frame)):
+            named.append((name, los, text))
+    return CheckpointStubs(len(items), short, named, unreadable)
+
+
+def count_stub_checkpoint_items(chapters_dir: Path) -> tuple[int, int, list[str]]:
+    """(total, stubs, unreadable): see :func:`checkpoint_stubs`."""
+    found = checkpoint_stubs(chapters_dir)
+    return found.total, len(found.stubs), found.unreadable
 
 
 def check_gate1_retrieval(slug: str, guide_dir: Path) -> GateResult:
@@ -532,18 +633,22 @@ def check_gate1_retrieval(slug: str, guide_dir: Path) -> GateResult:
     pct = float(match.group(1)) if match else 0.0
     coverage_ok = pct >= 100.0
 
-    total, stubs, unreadable = count_stub_checkpoint_items(layout.chapters_dir(guide_dir))
+    found = checkpoint_stubs(layout.chapters_dir(guide_dir))
+    total, stubs, unreadable = found.total, len(found.stubs), found.unreadable
     stubs_ok = stubs == 0
 
     parts = [f"coverage {pct:.1f}%" if match else "coverage unknown"]
     if total:
         parts.append(f"stubs {stubs}/{total} ({stubs / total * 100:.0f}%)")
+        if found.short > stubs:
+            parts.append(f"{found.short - stubs} other items under {STUB_MAX_WORDS} words")
     else:
         parts.append("stubs 0/0 (no checkpoint items)")
     if not coverage_ok:
         parts.append("< 100%")
     if not stubs_ok:
-        parts.append(">0 stubs (Gold requires 0)")
+        file, los, text = found.stubs[0]
+        parts.append(f">0 stubs (Gold requires 0), e.g. {file} {los}: {text[:60]}")
     if unreadable:
         parts.append(f"unreadable: {', '.join(unreadable)}")
     return GateResult("G1: 100% retrieval + zero checkpoint stubs",
