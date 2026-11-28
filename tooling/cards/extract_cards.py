@@ -648,6 +648,26 @@ def _expand_xref_seq(m: re.Match) -> str:
     return out
 
 
+_STEP_RE = re.compile(r'[ \t]*\\textbf\s*\{(?=\s*Step\s+\d)')
+
+
+def _mark_steps(text: str) -> str:
+    r"""``\textbf{Step N: label}`` → ``**Step N: label**`` in a paragraph of its own.
+
+    Worked solutions are written as numbered steps. Unwrapping the bold made the
+    steps invisible to readers of a long back and to ``audit_atomicity``.
+    """
+    out, pos = [], 0
+    for m in _STEP_RE.finditer(text):
+        span = _extract_balanced_braces(text, m.end() - 1)
+        if span is None or m.start() < pos:
+            continue
+        label = ' '.join(text[span[0]:span[1]].split())
+        out += [text[pos:m.start()].rstrip(), '\n\n' if text[:m.start()].strip() else '', f'**{label}**']
+        pos = span[1] + 1
+    return ''.join(out) + text[pos:]
+
+
 def _expand_substeps(text: str) -> str:
     """``\\substep{label}{content}`` → ``**Step N: label**`` + content, with matched braces."""
     out, pos, n = [], 0, 0
@@ -1399,7 +1419,7 @@ def extract_problems(content: str, source_file: str, volume: str, chapter: str, 
 
         # Clean up the text
         problem_clean = clean_latex(problem_text)
-        solution_clean = clean_latex(solution_text)
+        solution_clean = clean_latex(_mark_steps(solution_text))
 
         # Strip \companytags{} from problem text for ID generation
         problem_for_id = re.sub(r'\\companytags\{[^}]*\}', '', problem_clean)
@@ -1464,7 +1484,7 @@ def extract_problems(content: str, source_file: str, volume: str, chapter: str, 
 
         # Clean up the text
         problem_clean = clean_latex(problem_text)
-        solution_clean = clean_latex(solution_text)
+        solution_clean = clean_latex(_mark_steps(solution_text))
 
         # Use unified ID generator with title (problembox has explicit titles)
         card_id = generate_card_id(
