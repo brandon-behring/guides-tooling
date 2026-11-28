@@ -72,7 +72,7 @@ Lower-level checks consumed by the Makefile QA targets, each runnable as
 | Script | Purpose | Wired into Makefile target |
 |--------|---------|----------------------------|
 | `check_refs.py` | Cross-reference validation (internal labels, phantom labels) | `qa-refs` |
-| `check_latex_warnings.py` | LaTeX overflow detection (Overfull hbox >=50pt); JSON output for dashboard | `qa-presentation` |
+| `check_latex_warnings.py` | LaTeX overflow detection (Overfull hbox >=50pt), undefined citations/references, and cite keys with no bib entry (from the `.blg` beside the log); JSON output for dashboard | `qa-presentation` |
 | `extract_los.py` | LOS definition extraction & validation against `valid_levels` | `qa-los` |
 | `check_duplicates.py` | Duplicate chapter / card detection | `qa-cards` (part of) |
 

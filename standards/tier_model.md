@@ -114,7 +114,8 @@ The seven gates:
 - **G1 — retrieval coverage + no checkpoint stubs.** 100% of `\los{}` have at
   least one retrieval opportunity (problem / vignette / drill / checkpoint /
   interview card per [`card_standards.md`](card_standards.md)), AND no
-  `\item[LOS-ID]` entries with <10 words of body.
+  checkpoint item with <10 words of body, in either form (`\item[LOS-ID] ...`
+  or `\item ... \hfill\textit{(LOS-ID)}`).
 - **G2 — 11-audit clean.** Zero `FAIL` across all **11 audits** cataloged in
   [`audit_catalog.md`](audit_catalog.md): `atomicity`, `back_content`,
   `card_presentation`, `card_quality`, `content_freshness`, `content_quality`,

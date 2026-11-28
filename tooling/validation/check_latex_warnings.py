@@ -6,6 +6,8 @@ Validates:
 - Overfull \hbox warnings >= 50pt (visually impactful overflows)
 - tcolorbox overflow warnings
 - Undefined citations and references
+- Cite keys with no bib entry, from biber's .blg next to the .log (biber only
+  warns, and the page prints the bare key)
 
 Skips (counted but not gated):
 - Overfull <= 3pt (invisible to human eye, ~0.04in)
@@ -21,6 +23,7 @@ import argparse
 import json
 import re
 import sys
+from pathlib import Path
 from typing import NamedTuple
 
 
@@ -39,6 +42,7 @@ OVERFULL_VBOX_RE = re.compile(r"Overfull \\vbox.*?(\d+\.?\d*)pt too high")
 TCOLORBOX_RE = re.compile(r"upper box part has become overfull")
 UNDEF_CITATION_RE = re.compile(r"Citation.*undefined", re.IGNORECASE)
 UNDEF_REF_RE = re.compile(r"Reference.*undefined", re.IGNORECASE)
+BIBER_MISSING_RE = re.compile(r"> WARN - I didn't find a database entry for '([^']*)'")
 MARGINPAR_RE = re.compile(r"Marginpar.*moved")
 UNDERFULL_RE = re.compile(r"Underfull \\hbox")
 AUTHORED_SOURCE_RE = re.compile(
@@ -71,6 +75,7 @@ def parse_log(logfile: str) -> dict[str, list[WarningResult]]:
         "tcolorbox": [],
         "undef_citations": [],
         "undef_references": [],
+        "missing_bib_entries": [],
         "marginpar": [],
         "underfull": [],
     }
@@ -173,7 +178,20 @@ def parse_log(logfile: str) -> dict[str, list[WarningResult]]:
                 WarningResult(logfile, line_num, current_source, "underfull", line.strip())
             )
 
+    results["missing_bib_entries"] = parse_blg(logfile)
     return results
+
+
+def parse_blg(logfile: str) -> list[WarningResult]:
+    """Biber's missing-entry warnings from the .blg beside ``logfile`` (none if there is no .blg)."""
+    blg = Path(logfile).with_suffix(".blg")
+    if not blg.exists():
+        return []
+    return [
+        WarningResult(str(blg), n, str(blg), "missing_bib_entries", line.strip())
+        for n, line in enumerate(blg.read_text(encoding="utf-8", errors="replace").splitlines(), 1)
+        if BIBER_MISSING_RE.search(line)
+    ]
 
 
 def check_gates(results: dict[str, list[WarningResult]], threshold_red: int) -> bool:
@@ -183,6 +201,8 @@ def check_gates(results: dict[str, list[WarningResult]], threshold_red: int) -> 
     if len(results["undef_citations"]) > 0:
         return False
     if len(results["undef_references"]) > 0:
+        return False
+    if len(results["missing_bib_entries"]) > 0:
         return False
     return True
 
@@ -196,6 +216,7 @@ def print_summary(results: dict[str, list[WarningResult]], threshold_red: int) -
     ntcb = len(results["tcolorbox"])
     ncit = len(results["undef_citations"])
     nref = len(results["undef_references"])
+    nbib = len(results["missing_bib_entries"])
     nle3 = len(results["overfull_le3pt"])
     nmar = len(results["marginpar"])
     nund = len(results["underfull"])
@@ -210,6 +231,7 @@ def print_summary(results: dict[str, list[WarningResult]], threshold_red: int) -
     print(f"  tcolorbox overflow:   {ntcb:>3}  (info)")
     print(f"  Undefined citations:  {ncit:>3}  (threshold: 0)   {ok if ncit == 0 else fail}")
     print(f"  Undefined references: {nref:>3}  (threshold: 0)   {ok if nref == 0 else fail}")
+    print(f"  Missing bib entries:  {nbib:>3}  (threshold: 0)   {ok if nbib == 0 else fail}")
     print(f"  [skipped: {nle3} <=3pt, {nmar} marginpar, {nund} underfull]")
     print()
 
@@ -221,7 +243,7 @@ def print_summary(results: dict[str, list[WarningResult]], threshold_red: int) -
 
 def print_verbose(results: dict[str, list[WarningResult]]) -> None:
     """Print individual warning locations for gated categories."""
-    for cat in ("overfull_50pt", "undef_citations", "undef_references"):
+    for cat in ("overfull_50pt", "undef_citations", "undef_references", "missing_bib_entries"):
         warnings = results[cat]
         if warnings:
             print(f"\n  {cat} ({len(warnings)}):")
@@ -279,6 +301,7 @@ def print_json(results: dict[str, list[WarningResult]]) -> None:
         "tcolorbox": len(results["tcolorbox"]),
         "undef_citations": len(results["undef_citations"]),
         "undef_references": len(results["undef_references"]),
+        "missing_bib_entries": len(results["missing_bib_entries"]),
         "skipped_le3pt": len(results["overfull_le3pt"]),
         "skipped_marginpar": len(results["marginpar"]),
         "skipped_underfull": len(results["underfull"]),
@@ -296,6 +319,7 @@ def print_json_by_source(results: dict[str, list[WarningResult]]) -> None:
             "tcolorbox": len(results["tcolorbox"]),
             "undef_citations": len(results["undef_citations"]),
             "undef_references": len(results["undef_references"]),
+            "missing_bib_entries": len(results["missing_bib_entries"]),
             "skipped_le3pt": len(results["overfull_le3pt"]),
             "skipped_marginpar": len(results["marginpar"]),
             "skipped_underfull": len(results["underfull"]),

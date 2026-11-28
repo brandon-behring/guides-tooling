@@ -124,3 +124,24 @@ def test_extract_los_question_mark_glob_is_expanded(tmp_path):  # f4: ?/[] are g
     )
     assert r.returncode == 0, r.stdout + r.stderr  # the ? glob expanded; no fatal "not found"
     assert "Total LOS: 1" in r.stdout
+
+
+# --------------------------------------------------------------- biber's .blg (guides-manning ROADMAP T5)
+MISSING_ENTRY = "[1822] Biber.pm:1234> WARN - I didn't find a database entry for 'nakano2021webgpt' (section 0)\n"
+
+
+def test_latex_missing_bib_entry_in_the_blg_fails(tmp_path):
+    (tmp_path / "b.log").write_text("all good\n")
+    (tmp_path / "b.blg").write_text(MISSING_ENTRY)
+    r = _run(CHECK_LATEX, tmp_path / "b.log", "--json")
+    assert r.returncode == 1 and json.loads(r.stdout)["missing_bib_entries"] == 1
+    r = _run(CHECK_LATEX, tmp_path / "b.log", "--verbose", "--by-file")
+    assert r.returncode == 1 and "Missing bib entries:    1" in r.stdout and "nakano2021webgpt" in r.stdout
+
+
+def test_latex_benign_or_absent_blg_passes(tmp_path):
+    (tmp_path / "b.log").write_text("all good\n")
+    assert _run(CHECK_LATEX, tmp_path / "b.log", "--json").returncode == 0
+    (tmp_path / "b.blg").write_text("[1] Biber.pm:1> WARN - Name in key 'x' is empty\n")
+    r = _run(CHECK_LATEX, tmp_path / "b.log", "--json")
+    assert r.returncode == 0 and json.loads(r.stdout)["missing_bib_entries"] == 0

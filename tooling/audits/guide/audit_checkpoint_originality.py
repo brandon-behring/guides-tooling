@@ -41,7 +41,8 @@ Three complementary signals; a hit on ANY flags the item:
       as ``verbatim-los``; gated separately by ``--strict-los`` so the tail flip
       (gm#77) and the LOS flip can land independently.
 
-Counts are over checkpoint PROMPTS. A checkpoint box may repeat ``\item[LOS]`` in a
+Both checkpoint forms count: ``\item[LOS] prompt`` and ``\item prompt
+\hfill\textit{(LOS)}`` (gt#25). Counts are over checkpoint PROMPTS. A checkpoint box may repeat ``\item[LOS]`` in a
 paired ``\textbf{Answers:}`` enumerate; an answer-key item -- one inside the Answers
 enumerate whose LOS-ID ALSO appears as a question -- is excluded. This is NOT a LOS-ID
 dedup (a question list may legitimately reuse a LOS-ID for two distinct prompts, which
@@ -76,7 +77,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tooling._fail_loud import read_text_or_warn, warn_audit_error
-from tooling.audits.fleet.audit_gold import CHECKPOINT_ITEM_RE  # single source of truth
+from tooling.audits.fleet.audit_gold import iter_checkpoint_items  # single source of truth
 from tooling.audits.guide._guide_scope import (
     chapter_files,
     guide_dir_for_slug,
@@ -175,7 +176,7 @@ def _norm_words(body: str) -> list[str]:
 
 
 def _answer_key_offsets(content: str) -> set[int]:
-    """Start offsets of answer-key ``\\item[LOS]`` items.
+    """Start offsets of answer-key items (shown here as ``\\item[LOS]``).
 
     A true answer key is an ``\\item[LOS]`` inside a box's Answers enumerate whose
     LOS-ID ALSO appears as a question in the same box (a positional answer to a
@@ -189,11 +190,10 @@ def _answer_key_offsets(content: str) -> set[int]:
         marker = _ANSWERS_MARK_RE.search(content, box_start, box_end)
         if not marker:
             continue
-        q_los = {m.group(1)
-                 for m in CHECKPOINT_ITEM_RE.finditer(content[box_start:marker.start()])}
-        for m in CHECKPOINT_ITEM_RE.finditer(content[marker.start():box_end]):
-            if m.group(1) in q_los:
-                offsets.add(marker.start() + m.start())
+        q_los = {i.los for i in iter_checkpoint_items(content[box_start:marker.start()])}
+        for item in iter_checkpoint_items(content[marker.start():box_end]):
+            if item.los in q_los:
+                offsets.add(marker.start() + item.start)
     return offsets
 
 
@@ -213,12 +213,11 @@ def _guide_items(
                 unreadable.append(tex.name)
             continue
         answer_keys = _answer_key_offsets(content)
-        for m in CHECKPOINT_ITEM_RE.finditer(content):
-            if m.start() in answer_keys:
+        for item in iter_checkpoint_items(content):
+            if item.start in answer_keys:
                 continue  # a positional answer key, not a prompt
-            words = _norm_words(m.group(2))
-            line = content[: m.start()].count("\n") + 1
-            items.append((tex.name, line, m.group(1), words))
+            line = content[: item.start].count("\n") + 1
+            items.append((tex.name, line, item.los, _norm_words(item.body)))
     return items
 
 

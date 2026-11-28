@@ -82,3 +82,15 @@ def test_gb_fails_on_biber_hard_error(tmp_path, monkeypatch):
     g = check_gate_build(_buildable_guide(tmp_path))
     assert not g.passed
     assert "biber ERROR in .blg" in g.detail
+
+
+# ── a cite key with no bib entry (guides-manning ROADMAP T5) ─────────────────
+MISSING_ENTRY = ("[1822] Biber.pm:1234> WARN - I didn't find a database entry for "
+                 "'nakano2021webgpt' (section 0)")
+
+
+def test_gb_fails_on_missing_entry_warn(tmp_path, monkeypatch):
+    _stub_make(monkeypatch, {"main_digital.log": "", "main_digital.blg": f"{MISSING_ENTRY}\n{MISSING_ENTRY}\n"})
+    g = check_gate_build(_buildable_guide(tmp_path))
+    assert not g.passed
+    assert "1 cite key(s) with no bib entry in .blg; e.g. 'nakano2021webgpt'" in g.detail

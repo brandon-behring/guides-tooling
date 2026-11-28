@@ -87,6 +87,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 import yaml
 
@@ -149,6 +150,46 @@ CROSSREF_RE = re.compile(r"\\crossrefmargin\{")
 CHECKPOINT_ITEM_RE = re.compile(
     r"\\item\[([A-Z][A-Z0-9-]*-[\d.]+)\](.*?)(?=\\item\[|\\end\{)", re.DOTALL
 )
+
+# The other checkpoint form: ``\item Question text \hfill\textit{(LOS-1.2)}``.
+CHECKPOINT_HFILL_TAG_RE = re.compile(
+    r"\\hfill\s*\\textit\s*\{\s*\(\s*([A-Z][A-Z0-9-]*-\d[\d.]*)[^)]*\)\s*\}"
+)
+_PLAIN_ITEM_RE = re.compile(r"\\item\b(?!\s*\[)")
+_COMMENT_LINE_RE = re.compile(r"(?m)^[ \t]*%.*$")
+
+
+class CheckpointItem(NamedTuple):
+    """One LOS-tagged checkpoint item, in either form."""
+    start: int
+    los: str
+    body: str
+
+
+def iter_checkpoint_items(content: str) -> list[CheckpointItem]:
+    r"""Every LOS-tagged checkpoint item, in file order.
+
+    Two forms: ``\item[LOS-1.2] body`` and ``\item body \hfill\textit{(LOS-1.2)}``.
+    The body never includes the tag. An ``\item[LOS]`` body ends where an item of
+    the second form begins, so a short item cannot borrow its neighbour's words.
+    """
+    items: list[CheckpointItem] = []
+    # A commented-out item is not an item; blanking keeps every offset.
+    live = _COMMENT_LINE_RE.sub(lambda m: " " * len(m.group(0)), content)
+    prev_end = 0
+    for tag in CHECKPOINT_HFILL_TAG_RE.finditer(live):
+        openers = list(_PLAIN_ITEM_RE.finditer(live, prev_end, tag.start()))
+        if openers and openers[-1].start() > live.rfind("\\item[", prev_end, tag.start()):
+            m = openers[-1]
+            items.append(CheckpointItem(m.start(), tag.group(1), live[m.end():tag.start()]))
+        prev_end = tag.end()
+    starts = [i.start for i in items]
+    for m in CHECKPOINT_ITEM_RE.finditer(content):
+        end = min([s for s in starts if m.start() < s < m.end()], default=m.end())
+        body = CHECKPOINT_HFILL_TAG_RE.sub(" ", content[m.start(2):end])
+        items.append(CheckpointItem(m.start(), m.group(1), body))
+    return sorted(items)
+
 
 # ---------------------------------------------------------------------------
 # G5 -- source-fidelity doc thresholds (carried over verbatim).
@@ -456,7 +497,7 @@ class HonestReport:
 # ---------------------------------------------------------------------------
 
 def count_stub_checkpoint_items(chapters_dir: Path) -> tuple[int, int, list[str]]:
-    """(total, stubs, unreadable) where a stub is a \\item[LOS-ID] with <10 words of body.
+    """(total, stubs, unreadable) where a stub is a checkpoint item with <10 words of body.
 
     An unreadable chapter is returned by NAME in ``unreadable`` rather than skipped:
     a skipped file under-counts both numbers and lets ``stubs == 0`` pass the gate
@@ -471,9 +512,9 @@ def count_stub_checkpoint_items(chapters_dir: Path) -> tuple[int, int, list[str]
         if content is None:
             unreadable.append(tex.name)
             continue
-        for match in CHECKPOINT_ITEM_RE.finditer(content):
+        for item in iter_checkpoint_items(content):
             total += 1
-            body = match.group(2).strip()
+            body = item.body.strip()
             # Strip macro NAMES + optional [..] args but keep {...} arg contents
             # (so prose inside \textbf{...}/\emph{...} still counts); the next
             # pass removes the braces, leaving the words.
@@ -977,6 +1018,9 @@ _UNDEF_CITE_RE = re.compile(
 # ("BibTeX subsystem: warning: comma(s) at end of name (removing)") never says
 # "skipping"; INFO-level skip lines are excluded by the "> WARN - " anchor.
 _BIBER_ERR_RE = re.compile(r"> (?:ERROR|FATAL) -")
+# A cite key with no bib entry: "WARN - I didn't find a database entry for 'x' (section 0)".
+# The page prints the bare key; gt T5.
+_BIBER_MISSING_RE = re.compile(r"> WARN - I didn't find a database entry for '(?P<key>[^']*)'")
 # Case-insensitive: biber capitalizes the first word of some messages
 # ("WARN - Skipping entry ..."), and a dropped entry is a dropped entry.
 _BIBER_SKIP_RE = re.compile(r"> WARN - (?P<msg>[^\n]*\bskipping\b[^\n]*)", re.IGNORECASE)
@@ -984,8 +1028,8 @@ _BIBER_SKIP_RE = re.compile(r"> WARN - (?P<msg>[^\n]*\bskipping\b[^\n]*)", re.IG
 
 def check_gate_build(guide_dir: Path) -> GateResult:
     """GB: fresh 2-pass ``make digital`` with a clean log (LaTeX errors, undefined
-    cites/refs, biber errors AND biber "skipping" warnings -- a dropped bib entry --
-    all fail it; a non-zero make rc is not required because guide Makefiles may
+    cites/refs, biber errors AND biber "skipping" / missing-entry warnings -- a dropped
+    or absent bib entry -- all fail it; a non-zero make rc is not required because guide Makefiles may
     ``-``-ignore the underlying tool's exit code)."""
     from tooling.qa.guide_readiness import _LATEX_ERROR_RE
     guide_sub = guide_dir / "guide"
@@ -1008,7 +1052,8 @@ def check_gate_build(guide_dir: Path) -> GateResult:
     blg_text = blg.read_text(errors="replace") if blg.exists() else ""
     biber_err = bool(_BIBER_ERR_RE.search(blg_text))
     biber_skip = _BIBER_SKIP_RE.search(blg_text)
-    if proc.returncode == 0 and not err_lines and not undef and not biber_err and not biber_skip:
+    missing = sorted(set(_BIBER_MISSING_RE.findall(blg_text)))
+    if proc.returncode == 0 and not (err_lines or undef or biber_err or biber_skip or missing):
         return GateResult(name, True, "rc=0; 0 LaTeX errors; cites + biber clean")
     parts = [f"rc={proc.returncode}"]
     if err_lines:
@@ -1019,7 +1064,9 @@ def check_gate_build(guide_dir: Path) -> GateResult:
         parts.append("biber ERROR in .blg (failed/skipped entry)")
     if biber_skip:
         parts.append(f"biber WARN skipped entry in .blg: {biber_skip.group('msg')[:70]}")
-    if proc.returncode != 0 and not (err_lines or undef or biber_err or biber_skip):
+    if missing:
+        parts.append(f"{len(missing)} cite key(s) with no bib entry in .blg; e.g. {missing[0]!r}")
+    if proc.returncode != 0 and not (err_lines or undef or biber_err or biber_skip or missing):
         parts.append("build rc!=0 (see main_digital.log)")
     return GateResult(name, False, "; ".join(parts))
 
