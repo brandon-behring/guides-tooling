@@ -37,8 +37,11 @@ from tooling._fail_loud import warn_audit_error
 # one paragraph (with no \item) is a run-on list. The conversion policy converts
 # 3+ inline items to a real list and deliberately leaves 2-item enumerations as
 # prose (a "(1) X (2) Y" sentence contrast), so the audit threshold matches: 3+.
-NUM = re.compile(r"\([1-9]\)[~ ]")
-LET = re.compile(r"\([a-e]\)[~ ]")
+# A marker that ends its table cell ("Leaked secrets (1) &", "Art.~73(2) \\", "128 (8) &") labels
+# nothing: it is a value or a citation, so it is not counted.
+_CELL_END = r"(?!\s*(?:&|\\\\))"
+NUM = re.compile(r"\([1-9]\)[~ ]" + _CELL_END)
+LET = re.compile(r"\([a-e]\)[~ ]" + _CELL_END)
 # Inline section-header labels: \textbf{Case for:} \textbf{Critique:} — two in
 # one paragraph (with no \item) is the "inline section headers" anti-pattern.
 HDR = re.compile(r"\\textbf\{[^}]*:\s*\}")
@@ -70,6 +73,9 @@ EXCLUDE_TCB = re.compile(
     r".*?\\end\{tcolorbox\}",
     re.DOTALL,
 )
+# A figure's node names and coordinates ("(a) -- (b)") are drawing code, and the "(a) … (b) …" of
+# its caption name its panels.
+EXCLUDE_FIGURE = re.compile(r"\\begin\{(figure\*?|tikzpicture|axis)\}.*?\\end\{\1\}", re.DOTALL)
 # Math is not prose: an aligned/equation block's `\textbf{REINFORCE:}`-style row
 # labels are equation labels, not inline section headers; and value-function
 # notation like `$V(1)$, $V(2)$` is not a `(1)…(2)…` enumeration. Strip display-
@@ -127,7 +133,7 @@ def _strip_margin_macros(text: str) -> str:
 
 def scan_text(text: str) -> int:
     text = EXCLUDE_TCB.sub(" ", EXCLUDE_ENV.sub(" ", text))
-    text = EXCLUDE_MATH.sub(" ", text)
+    text = EXCLUDE_MATH.sub(" ", EXCLUDE_FIGURE.sub(" ", text))
     text = _strip_margin_macros(text)
     text = INLINE_MATH.sub(" ", text)
     flagged = 0
