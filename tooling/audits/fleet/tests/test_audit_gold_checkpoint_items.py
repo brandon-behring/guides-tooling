@@ -273,3 +273,17 @@ def test_the_short_title_of_a_chapter_is_a_title_too(tmp_path):
     mods = {f"0{n}_m{n}.tex": mod(s, t) for n, (s, t) in enumerate(
         [("Caching", "Caching at the Edge"), ("Queues", "Queues and Streams"), ("Locks", "Locks in Practice")], 1)}
     assert len(_guide(tmp_path, mods).stubs) == 3
+
+
+def _numbered(n: int, title: str) -> str:
+    return (rf"\moduleheader{{M{n}}}{{{title}}}{{About it.}}" "\n" r"\begin{enumerate}" "\n"
+            rf"\item Restate TA-{n}.1 in your own words. \hfill\textit{{(TA-{n}.1)}}" "\n"
+            rf"\item Summarize Module {n} in one sentence. \hfill\textit{{(TA-{n}.2)}}" "\n"
+            rf"\item Contrast this with Module {n + 3} briefly. \hfill\textit{{(TA-{n}.3)}}" "\n"
+            r"\end{enumerate}")
+
+
+def test_a_sentence_that_differs_only_by_its_own_module_number_or_los_code_is_one_sentence(tmp_path):
+    found = _guide(tmp_path, {f"0{n}_m{n}_x.tex": _numbered(n, t) for n, t in enumerate(["Caching", "Queues", "Locks"], 1)})
+    # Another module's number is content: "Contrast this with Module 4" is asked once.
+    assert sorted(los for _, los, _ in found.stubs) == ["TA-1.1", "TA-1.2", "TA-2.1", "TA-2.2", "TA-3.1", "TA-3.2"]

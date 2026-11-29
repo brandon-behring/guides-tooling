@@ -167,6 +167,14 @@ def test_latex_blg_warning_for_a_key_no_longer_cited_is_stale(tmp_path):
     assert json.loads(_run(CHECK_LATEX, tmp_path / "b.log", "--json").stdout)["missing_bib_entries"] == 1
 
 
+def test_latex_bcf_keys_are_xml(tmp_path):
+    # "smith&jones2020" is written smith&amp;jones2020 in the .bcf; the .blg names the key itself.
+    (tmp_path / "b.log").write_text("all good\n")
+    (tmp_path / "b.blg").write_text(MISSING_ENTRY.replace("nakano2021webgpt", "smith&jones2020"))
+    (tmp_path / "b.bcf").write_text("<bcf:citekey order=\"1\">smith&amp;jones2020</bcf:citekey>\n")
+    assert json.loads(_run(CHECK_LATEX, tmp_path / "b.log", "--json").stdout)["missing_bib_entries"] == 1
+
+
 def test_latex_unreadable_blg_is_reported_not_raised(tmp_path):
     (tmp_path / "b.log").write_text("all good\n")
     (tmp_path / "b.blg").mkdir()

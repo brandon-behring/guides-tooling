@@ -118,7 +118,8 @@ The seven gates:
   `\item ... \hfill\textit{(LOS-ID)}`). A stub is an item under 10 words whose
   text is boilerplate: the same sentence, or the same sentence with the
   module's title pasted in ("What tools support <title>?", three or more words
-  besides the title), in three or more modules of the guide. A short question
+  besides the title) or its own number or LOS code ("Summarize Module 3 in one
+  sentence."), in three or more modules of the guide. A short question
   asked once is not a stub; the gate reports how many such items a guide has.
   (Owner ruling 2026-11-28; before it, every item under 10 words failed.)
 - **G2 — 11-audit clean.** Zero `FAIL` across all **11 audits** cataloged in

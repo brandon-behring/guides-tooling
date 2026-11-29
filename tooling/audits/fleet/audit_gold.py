@@ -605,6 +605,21 @@ def _title_frames(words: list[str], titles: list[list[str]]) -> set[tuple[str, .
     return frames
 
 
+_NUMBERED_UNIT_WORDS = frozenset({"module", "chapter", "part", "unit", "lesson", "section", "week"})
+
+
+def _own_numbers_slotted(words: list[str], los: str, module: str) -> list[str]:
+    """``words`` with the item's own LOS code, and its module's number after "module",
+    "chapter" and the like, replaced by a slot: "Summarize Module 3 in one sentence."
+    stamped into every module is one sentence. Other numbers are content and stay."""
+    number = module[1:] if re.fullmatch(r"m\d+", module) else None
+    out = []
+    for i, word in enumerate(words):
+        own = word == los.lower() or (word == number and i and words[i - 1] in _NUMBERED_UNIT_WORDS)
+        out.append(_TITLE_SLOT if own else word)
+    return out
+
+
 def checkpoint_stubs(chapters_dir: Path) -> CheckpointStubs:
     """Count a guide's checkpoint prompts and name its stubs.
 
@@ -633,7 +648,7 @@ def checkpoint_stubs(chapters_dir: Path) -> CheckpointStubs:
         for item in iter_checkpoint_items(content):
             if item.start in answers:
                 continue
-            words = checkpoint_words(item.body)
+            words = _own_numbers_slotted(checkpoint_words(item.body), item.los, module)
             items.append((tex.name, module, item.los, " ".join(item.body.split()),
                           [tuple(words), *sorted(_title_frames(words, titles))]))
             short_keys.append(len(words) < STUB_MAX_WORDS)
@@ -1172,7 +1187,10 @@ def check_gate_build(guide_dir: Path) -> GateResult:
         return GateResult(name, False, "no buildable guide/ (Makefile/main.tex missing)")
     # Remove stale intermediates so the .bbl/.blg/.log we scan are THIS build's
     # (a stale .bbl can mask a real bib break; a stale .blg can fake a biber error).
-    for ext in ("bbl", "bcf", "aux", "blg", "run.xml"):
+    # The index and latexmk's own state go too: a main_digital.ind left by an older
+    # source stopped lualatex on its first pass, so makeindex never ran again and a
+    # guide with clean sources failed GB (practices_python_pro, 2026-11-28).
+    for ext in ("bbl", "bcf", "aux", "blg", "run.xml", "ind", "ilg", "idx", "toc", "out", "fdb_latexmk", "fls"):
         (guide_sub / f"main_digital.{ext}").unlink(missing_ok=True)
     proc = subprocess.run(
         ["make", "-C", str(guide_sub), "digital"],

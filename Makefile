@@ -30,7 +30,7 @@ qa-refs:
 qa-los:
 	$(PY) -m tooling.validation.extract_los chapters/*.tex --validate
 qa-presentation:
-	$(PY) -m tooling.validation.check_latex_warnings $(MAIN).log
+	$(PY) -m tooling.validation.check_latex_warnings $(MAIN)_digital.log $(MAIN).log
 qa-health:
 	$(PY) -m tooling.qa.guide_health --config ../guide_qa.yaml
 qa-ready:

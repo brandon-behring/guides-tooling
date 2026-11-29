@@ -101,3 +101,21 @@ def test_gb_fails_on_a_missing_crossref_entry(tmp_path, monkeypatch):
     _stub_make(monkeypatch, {"main_digital.log": "", "main_digital.blg": blg})
     g = check_gate_build(_buildable_guide(tmp_path))
     assert not g.passed and "'conf2026'" in g.detail
+
+
+def test_gb_removes_every_intermediate_of_the_job_before_building(tmp_path, monkeypatch):
+    # A main_digital.ind left by an older source stopped lualatex, so makeindex never ran
+    # again and a guide with clean sources failed GB (practices_python_pro, 2026-11-28).
+    root = _buildable_guide(tmp_path)
+    stale = ("ind", "ilg", "idx", "toc", "out", "fdb_latexmk", "fls", "bbl", "bcf", "aux", "blg", "run.xml")
+    for ext in stale:
+        (root / "guide" / f"main_digital.{ext}").write_text("left by an older build", encoding="utf-8")
+    seen: list[str] = []
+
+    def run(cmd, **_kw):
+        seen.extend(p.name for p in (root / "guide").glob("main_digital.*"))
+        (root / "guide" / "main_digital.log").write_text("", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    monkeypatch.setattr(audit_gold.subprocess, "run", run)
+    check_gate_build(root)
+    assert seen == []

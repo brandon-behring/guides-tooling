@@ -21,6 +21,7 @@ Usage:
 """
 
 import argparse
+import html
 import json
 import re
 import sys
@@ -200,7 +201,8 @@ def parse_blg(logfile: str) -> list[WarningResult]:
     except OSError as exc:
         return [WarningResult(str(blg), 0, str(blg), "missing_bib_entries", f"cannot read {blg}: {exc}")]
     bcf = blg.with_suffix(".bcf")
-    cited = set(BCF_CITEKEY_RE.findall(bcf.read_text(encoding="utf-8", errors="replace"))) if bcf.is_file() else None
+    cited = ({html.unescape(key) for key in BCF_CITEKEY_RE.findall(bcf.read_text(encoding="utf-8", errors="replace"))}
+             if bcf.is_file() else None)
     found = []
     for n, line in enumerate(lines, 1):
         m = BIBER_MISSING_RE.search(line)
