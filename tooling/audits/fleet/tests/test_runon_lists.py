@@ -12,6 +12,7 @@ from tooling.audits.fleet.audit_runon_lists import scan_text
     r"Check (1) & one thing (2) & another, then (1) this, (2) that, (3) the other.",
     r"\begin{tabular}{p{9cm}} DPIA & (1) describe it, (2) assess it, (3) reduce it \\ \end{tabular}",  # a list in a cell
     r"\begin{tabular}{p{3cm}} (1) a, (2) b, (3) $c$ \\ \end{tabular}",
+    "(1) a, (2) b,\n\\begin{figure}\\end{figure}\n(3) c.",  # a float does not end its paragraph
     "% \\begin{figure}\n(1) a, (2) b, (3) c.\n% \\end{figure}",
 ])
 def test_a_run_on_list_is_flagged(text):

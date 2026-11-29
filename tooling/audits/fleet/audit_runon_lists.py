@@ -134,7 +134,7 @@ def _strip_margin_macros(text: str) -> str:
 def scan_text(text: str) -> int:
     text = re.sub(r"(?<!\\)((?:\\\\)*)%.*", r"\1", text)  # a comment is not prose, nor does it open a figure
     text = EXCLUDE_TCB.sub(" ", EXCLUDE_ENV.sub(" ", text))
-    text = EXCLUDE_MATH.sub(" ", EXCLUDE_FIGURE.sub(" ", text))
+    text = EXCLUDE_MATH.sub(" ", EXCLUDE_FIGURE.sub(" FIGURE ", text))
     text = _strip_margin_macros(text)
     text = INLINE_MATH.sub(" x ", text)  # an item that is only a formula is still an item
     flagged = 0
