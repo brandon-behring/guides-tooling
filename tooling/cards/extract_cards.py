@@ -773,7 +773,7 @@ _LISTING_LANGS = {'verbatim': '', 'Verbatim': '', 'lstlisting': '', 'minted': ''
                   'bashcode': 'bash', 'sqlcode': 'sql', 'jsoncode': 'json'}
 _LISTING_RE = re.compile(
     r'\\begin\{(?P<env>' + '|'.join(_LISTING_LANGS) + r')(?P<star>\*?)\}'
-    r'(?P<opt>\[(?:[^\[\]{}]|\{[^{}]*\}|\[[^\[\]]*\])*\])?(?:[ \t]*(?P<arg>\{[^{}\n]*\}))?'
+    r'(?P<opt>\[(?:[^\[\]{}]|\{(?:[^{}]|\{[^{}]*\})*\}|\[[^\[\]]*\])*\])?(?:[ \t]*(?P<arg>\{[^{}\n]*\}))?'
     r'(?P<code>(?s:.*?))\\end\{(?P=env)(?P=star)\}')
 
 
@@ -803,7 +803,7 @@ def _listing_fence(m: re.Match) -> str:
 # (``\%`` is not a comment; in ``\\%`` the backslashes are a line break and the comment is
 # real), a comment. Whichever starts first wins, so a commented-out listing is a comment.
 _LITERAL_RE = re.compile(
-    _LISTING_RE.pattern + r'|\\(?:verb\*?|lstinline(?:\[[^\]]*\])?)(?P<delim>[^A-Za-z0-9\s*{])(?P<content>[^\n]+?)(?P=delim)'
+    _LISTING_RE.pattern + r'|\\(?:verb\*?|lstinline(?:\[[^\]]*\])?|mintinline(?:\[[^\]]*\])?\{[^{}]*\})(?P<delim>[^A-Za-z0-9\s*{])(?P<content>[^\n]+?)(?P=delim)'
     r'|\\(?:url|nolinkurl|path)\*?(?P<mark>[^A-Za-z0-9\s*{])[^\n]*?(?P=mark)'
     r'|\\(?:url|nolinkurl|path|href)\*?(?:\[[^\]]*\])?\{[^{}\n]*\}|\\.|(?P<comment>%[^\n]*)')
 
@@ -2750,9 +2750,9 @@ def _part_cloze_braces(text: str) -> str:
     out, pos = [], 0
     for m in re.finditer(r'\{\{c\d+::', text):
         depth, i = 0, m.end()
-        while i < len(text) and not (depth == 0 and text[i - 1] != '\\' and text.startswith('}}', i)):
-            depth += {'{': 1, '}': -1}.get(text[i], 0) if text[i - 1] != '\\' else 0
-            i += 1
+        while i < len(text) and not (depth == 0 and text.startswith('}}', i)):
+            depth += {'{': 1, '}': -1}.get(text[i], 0)
+            i += 2 if text[i] == '\\' else 1   # an escaped brace is not a brace; ``\\\\`` is a line break
         if i < len(text) and m.start() >= pos and '{{c' not in text[m.end():i]:  # a nested deletion keeps its own braces
             inner = re.sub(r'\}(?=\})', '} ', text[m.end():i])
             out += [text[pos:m.end()], inner, ' ' if inner.endswith('}') else '']

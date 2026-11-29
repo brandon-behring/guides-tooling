@@ -534,7 +534,7 @@ def test_formulas_that_touch_are_not_a_display():
 class TestLastDelta:
     """Edge cases from the last second look; none occurs in the fleet on 2026-11-29."""
 
-    @pytest.mark.parametrize("before", [r"\lstinline|%|", r"\url|a%20b|", r"\href[page=2]{a%20b}{L}", r"\path+50%+"])
+    @pytest.mark.parametrize("before", [r"\lstinline|%|", r"\url|a%20b|", r"\href[page=2]{a%20b}{L}", r"\path+50%+", r"\mintinline{python}|5 % 2|"])
     def test_a_percent_in_an_inline_literal_is_not_a_comment(self, before):
         from tooling.cards.extract_cards import _strip_comments
         assert r"\term{x}{y}" in _strip_comments(before + r"\term{x}{y}")
@@ -548,6 +548,7 @@ class TestLastDelta:
     @pytest.mark.parametrize("text, out", [
         (r"{{c1::{{c2::x}}}}", r"{{c1::{{c2::x}}}}"),
         (r"{{c1::\}}}", r"{{c1::\} }}"),
+        (r"{{c1::\text{a\\}}}", r"{{c1::\text{a\\} }}"),
         (r"{{c1::\pi_\text{ref}}}", r"{{c1::\pi_\text{ref} }}"),
     ])
     def test_cloze_braces(self, text, out):
@@ -574,3 +575,7 @@ class TestLastDelta:
         from tooling.cards.wrap_long_lines import wrap_long_text
         out = wrap_long_text("```a``b```\n" + "A sentence that goes on. " * 20)
         assert max(len(line) for line in out.split("\n")) <= 200
+
+    def test_a_listing_option_with_a_command_in_braces(self):
+        tex = "\\begin{lstlisting}[language=Python, caption={The \\texttt{f} call}]\nx = 1\n\\end{lstlisting}"
+        assert clean_latex(tex).strip() == "```python\nx = 1\n```"
