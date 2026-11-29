@@ -14,13 +14,13 @@ parameter linking the card to a learning outcome.
 
 | Type | Extracted from | LOS-linked? | Purpose |
 |------|---------------|-------------|---------|
-| `term` | `\term[LOS]{name}{definition}` | optional | Inline glossary definitions |
+| `term` | `\term[LOS]{name}{definition}` | optional | Inline glossary definitions; a glossary-appendix term that a module also defines makes no card of its own |
 | `keyconcept` | `\begin{keyconcept}[Title][LOS]...\end{keyconcept}` | optional | Core-insight boxes |
 | `checkpoint` | Chapter-end checkpoint questions (author-defined pattern) | yes | Low-stakes recall checkpoints |
 | `problem` | `\begin{problem}[Title][LOS][Difficulty][Scaffolding]...\end{problem}` + solution | required | Exercises with worked solutions |
 | `vignette` | `\begin{vignette}[Title][LOS]...` | optional | Case-study judgment questions |
 | `drill` | `\begin{drill}[LOS]...\end{drill}` | optional | Quick calculation practice |
-| `interview` / `interviewcontext` | `\begin{interviewcontext}[Title][LOS]...` | optional | Interview-focused contexts |
+| `interview` / `interviewcontext` | `\begin{interviewcontext}[Title][LOS]...` | optional | Interview-focused contexts; the title becomes the front (a question is used as is, any other title is framed as one) |
 
 ### Specialized (used where pedagogically appropriate)
 
@@ -67,13 +67,22 @@ key, split into `common` and `specialized`).
 
 Format: `{los_prefix_lower}-{volume}-{chapter}-{TYPE}-{slug}`
 
-Examples:
-- `trb-m1-1-TERM-cuped` (RLHF Book, module 1, chapter 1, term card on CUPED)
-- `bll-m3-2-PROBLEM-bpe-training` (LLM from Scratch, module 3, chapter 2)
+- `los_prefix_lower`: `los.prefix` of the guide's `guide_qa.yaml`, in lower case.
+  `make cards` warns when the chapters use another LOS prefix.
+- `volume`: the module of the file (`03_m3_x.tex` → `m3`), `app` for an appendix,
+  or the real volume in a multi-volume guide (`vol1`).
+- `chapter`: the file's leading number, or the appendix letter.
+- `slug`: the title in upper case with underscores, at most 50 characters. A slug
+  under 4 characters gets a short hash of the title.
 
-Enforcement: `tooling.cards.extract_cards` maintains a `seen_ids` set and fails
-extraction on collision. IDs are deterministic (same LaTeX input → same ID
-across rebuilds).
+Examples:
+- `trb-m1-1-TERM-CUPED` (RLHF Book, module 1, file 01, term card on CUPED)
+- `bll-m3-3-PROB-BPE_TRAINING` (LLM from Scratch, module 3, file 03)
+- `mad-app-c-TERM-AI_H0A40E3` (glossary appendix, short title)
+
+`tooling.cards.extract_cards` keeps a `seen_ids` set. A collision gets a hash of
+the card's title and body, and is listed at the end of `make cards`. IDs are
+deterministic (same LaTeX input → same ID across rebuilds).
 
 ## Card presentation rules
 
@@ -227,6 +236,11 @@ back: |
 
 ## Splitting policy
 
+The extractor never cuts a field. A field longer than its type's review limit
+(for example 400 characters for a term, 500 for a redflag) is kept in full and
+listed under "Long fields" at the end of `make cards`; shorten or split it in
+the source.
+
 Long cards degrade spaced-repetition review quality. Thresholds:
 
 | Type | Split when | Structure required |
@@ -296,6 +310,23 @@ Some blocks are preserved as-is (never reformatted):
 - `\begin{equation}` — display equations
 
 The card-presentation fix automation skips cards containing these.
+
+## Code and solutions on cards
+
+- **Code is carried as written.** A listing (`minted`, `pycode`, `bashcode`, `sqlcode`,
+  `jsoncode`, `lstlisting`, `verbatim`) becomes a fenced block, `\verb|..|` becomes inline
+  code; no pass reads inside them, and nothing is escaped in them (`\$` in a code span is the
+  regular expression). A fence, or a span, is longer than any run of backticks it holds.
+  `\texttt{..}` is still LaTeX: it becomes inline code when
+  it holds characters the deck would read as markup (`<`, `|`, a backslash, `--`, `''`).
+- **A problem's answer is its own.** The `solution` block is inside the problem or is the
+  next block after it, with no other problem or vignette in between. A problem without one
+  makes no card and is listed on stderr ("no solution of their own"): bold
+  `Key Insight` / `Answer` paragraphs after the problem are not a solution block.
+- **TeX comments are not read.** They are removed before any structure is matched, so an `\item`
+  after a `%` on the same line is not on a card, as it is not in the PDF.
+- **Titles are text.** `vs.\ ` and `16\,GB` are cleaned on the front; the ID is made from the
+  title as written.
 
 ## Scaffolding levels
 

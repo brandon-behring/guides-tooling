@@ -84,7 +84,7 @@ def card_guid(deck_name: str, card_id: str) -> int:
 
     Args:
         deck_name: The source deck name (used as GUID namespace).
-        card_id: The unique card identifier (e.g., "vol0-ch01-TERM-KARMED_BANDIT").
+        card_id: The unique card identifier (e.g., "trb-m1-1-TERM-KARMED_BANDIT").
 
     Returns:
         Integer GUID suitable for genanki.

@@ -26,6 +26,8 @@ import argparse
 import hashlib
 import re
 import sys
+import textwrap
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -310,31 +312,18 @@ def slugify(text: str, max_len: int = 50) -> str:
 _id_collision_warnings: list[str] = []
 _generic_front_warnings: list[str] = []
 
-# Module-level guide slug for cross-guide ID uniqueness.
-# Set by main() via --guide-slug or auto-detected from output path.
-_guide_slug_default: str | None = None
+# ID prefix (the guide's LOS prefix in lower case), set by main().
+_id_prefix: str | None = None
+# (volume, chapter) parts of the IDs of the file being processed, set by process_file().
+_id_scope: tuple[str, str] | None = None
 
-
-def make_unique_id(base_id: str, seen_ids: set) -> str:
-    """Generate unique ID by adding counter suffix if collision detected.
-
-    DEPRECATED: Use generate_card_id() instead for new code.
-    This function is retained for backwards compatibility with existing
-    extraction functions that have their own semantic fallback logic.
-    """
-    if base_id not in seen_ids:
-        seen_ids.add(base_id)
-        return base_id
-
-    # Collision - add counter suffix and warn
-    counter = 2
-    while f"{base_id}_{counter}" in seen_ids:
-        counter += 1
-    unique_id = f"{base_id}_{counter}"
-    seen_ids.add(unique_id)
-
-    _id_collision_warnings.append(f"ID collision: {base_id} -> {unique_id}")
-    return unique_id
+# Before 2026-11-28 an ID began with the first path part ("chapters") and used the LOS
+# tag when the title was short. los_id values assigned by hand are stored under those
+# IDs, so each card's old ID is computed alongside and main() falls back to it. Delete
+# these (and _legacy_card_id) once every consuming repo has re-extracted its cards.
+_legacy_prefix: str | None = None
+_legacy_seen: set[str] = set()
+_legacy_ids: dict[str, str] = {}  # new ID -> old ID
 
 
 # Default set of generic titles that require semantic content fallback
@@ -381,6 +370,30 @@ def _extract_semantic_text(body: str) -> str:
     return ""
 
 
+def _semantic_slug(title: str, body: str, generic_titles: frozenset) -> str:
+    """Slug of the title, or of the first meaningful body line when the title is generic."""
+    if title.lower().strip() not in generic_titles:
+        return slugify(title, 50)
+    semantic_text = _extract_semantic_text(body)
+    return slugify(semantic_text[:60], 50) if semantic_text else ""
+
+
+def _legacy_card_id(volume: str, chapter: str, card_type: str, title: str, body: str,
+                    los_id: str | None, slug: str) -> str:
+    """The ID this card had before the prefix change (see _legacy_ids)."""
+    if len(slug) < 8 and los_id:
+        slug = '_'.join(sorted(p.strip().replace('-', '_').replace('.', '_').upper() for p in los_id.split(',')))
+    if len(slug) < 4:
+        slug = f"H{hashlib.md5((title + body).encode()).hexdigest()[:8].upper()}"
+    base_id = f"{volume}-{chapter}-{card_type}-{slug}"
+    if _legacy_prefix:
+        base_id = f"{_legacy_prefix}-{base_id}"
+    if base_id in _legacy_seen:
+        base_id += f"_H{hashlib.md5((title + body).encode()).hexdigest()[:6].upper()}"
+    _legacy_seen.add(base_id)
+    return base_id
+
+
 def generate_card_id(
     volume: str,
     chapter: str,
@@ -390,67 +403,52 @@ def generate_card_id(
     los_id: str | None,
     seen_ids: set,
     generic_titles: frozenset | None = None,
-    guide_slug: str | None = None
 ) -> str:
-    """Generate stable, semantic card ID with intelligent fallbacks.
+    """Generate a stable card ID: ``{los_prefix}-{volume}-{chapter}-{TYPE}-{slug}``.
 
-    Priority:
-    1. Semantic slug from title (if not generic)
-    2. Semantic slug from body content (if title is generic)
-    3. LOS-based slug (if body is too short)
-    4. Content hash (deterministic collision resolution)
+    The slug comes from the title, or from the body when the title is generic. A
+    slug under 4 characters ("C", "AI") gets a short content hash, so that "C" and
+    "C++" stay apart. A collision gets a hash of title and body, and a further
+    copy of the same card a running number.
 
     Args:
-        volume: Volume identifier (e.g., 'vol1')
-        chapter: Chapter identifier (e.g., 'ch04')
-        card_type: Card type for ID prefix (e.g., 'TERM', 'RF', 'PROB')
+        volume, chapter: ID parts used when no file is being processed (tests);
+            process_file() sets the real ones from the file name (see id_scope)
+        card_type: Card type for the ID (e.g., 'TERM', 'RF', 'PROB')
         title: Card title (may be generic)
         body: Card body content for semantic extraction
-        los_id: Optional LOS reference for fallback
+        los_id: LOS reference; only the legacy ID uses it
         seen_ids: Set of already-used IDs for collision detection
         generic_titles: Optional override of default generic title set
-        guide_slug: Optional guide identifier for cross-guide uniqueness
 
     Returns:
         Unique, deterministic card ID
     """
     generic_titles = generic_titles or GENERIC_TITLES
-
-    # Step 1: Try title-based slug
-    title_clean = title.lower().strip()
-    if title_clean not in generic_titles:
-        slug = slugify(title, 50)
-    else:
-        # Step 2: Extract semantic content from body
-        semantic_text = _extract_semantic_text(body)
-        slug = slugify(semantic_text[:60], 50) if semantic_text else ""
-
-    # Step 3: LOS fallback if slug too short
-    if len(slug) < 8 and los_id:
-        los_parts = [p.strip().replace('-', '_').replace('.', '_').upper()
-                     for p in los_id.split(',')]
-        slug = '_'.join(sorted(los_parts))
-
-    # Step 4: Content hash fallback if still too short
+    raw_slug = _semantic_slug(title, body, generic_titles)
+    slug = raw_slug
     if len(slug) < 4:
-        content_hash = hashlib.md5((title + body).encode()).hexdigest()[:8]
-        slug = f"H{content_hash.upper()}"
+        seed = title + body if title.lower().strip() in generic_titles else title
+        pad = f"H{hashlib.md5(seed.encode()).hexdigest()[:6].upper()}"
+        slug = f"{slug}_{pad}" if slug else pad
 
-    # Build ID with optional guide prefix for cross-guide uniqueness
-    # Use explicit arg first, then fall back to module-level default
-    effective_slug = guide_slug or _guide_slug_default
-    if effective_slug:
-        base_id = f"{effective_slug}-{volume}-{chapter}-{card_type}-{slug}"
-    else:
-        base_id = f"{volume}-{chapter}-{card_type}-{slug}"
+    id_volume, id_chapter = _id_scope or (volume, chapter)
+    base_id = f"{id_volume}-{id_chapter}-{card_type}-{slug}"
+    if _id_prefix:
+        base_id = f"{_id_prefix}-{base_id}"
 
     # Collision resolution with deterministic hash
     if base_id in seen_ids:
         content_hash = hashlib.md5((title + body).encode()).hexdigest()[:6]
-        base_id = f"{base_id}_H{content_hash.upper()}"
+        hashed = base_id = f"{base_id}_H{content_hash.upper()}"
+        copy = 1
+        while base_id in seen_ids:  # the same title and body again: a third card must not vanish
+            copy += 1
+            base_id = f"{hashed}_{copy}"
         _id_collision_warnings.append(f"Hash-resolved: {base_id}")
 
     seen_ids.add(base_id)
+    _legacy_ids.setdefault(base_id, _legacy_card_id(volume, chapter, card_type, title, body, los_id, raw_slug))
     return base_id
 
 
@@ -471,12 +469,6 @@ def check_generic_front(card: dict) -> None:
     for pattern in GENERIC_FRONT_PATTERNS:
         if front == pattern:
             _generic_front_warnings.append(f"Generic front: {card_id} has '{pattern}'")
-
-
-_TRAILING_HEADER_RE = re.compile(
-    r'(?:^|\n)\s*(?:Answer\s*:|Key\s+Insight\s*:).*',
-    re.IGNORECASE | re.DOTALL,
-)
 
 
 def _has_unclosed_math(text: str) -> tuple[str, int] | None:
@@ -529,164 +521,23 @@ def _has_unclosed_math(text: str) -> tuple[str, int] | None:
     return None
 
 
-def _extend_to_close_math(
-    text: str, cut_pos: int, max_extension: int = 400
-) -> int:
-    r"""Extend ``cut_pos`` to include a math-region closing delimiter.
+_DATA_URI_RE = re.compile(r'data:image/[^"\')\s]+')
 
-    If cutting ``text`` at ``cut_pos`` would leave a math region unclosed,
-    search forward for the matching closer. Extends the cut up to
-    ``max_extension`` additional characters. Returns the adjusted cut
-    position or ``cut_pos`` if no adjustment is needed.
+# Fields longer than their card type's review limit: (card_id, field, length, limit).
+_long_field_warnings: list[tuple[str, str, int, int]] = []
 
-    Falls back to rolling the cut *back* to before the opening delimiter
-    when extension would exceed the budget — better to drop the equation
-    entirely than emit broken LaTeX.
+
+def keep_full(text: str, limit: int, card_id: str, field: str) -> str:
+    """Return ``text`` unchanged; record a warning when it is longer than ``limit``.
+
+    Cards used to be cut at ``limit`` with no trace, which dropped answers and
+    conditions. The text is now always kept, and ``main`` prints the long fields
+    so the source can be split. An embedded base64 image does not count.
     """
-    prefix = text[:cut_pos]
-    unclosed = _has_unclosed_math(prefix)
-    if unclosed is None:
-        return cut_pos
-
-    kind, open_pos = unclosed
-    closer_for = {
-        "display_bracket": (r'\\\]', 2),    # \]
-        "display_dollar": (r'\$\$', 2),     # $$
-        "inline_paren": (r'\\\)', 2),       # \)
-        "inline_dollar": (r'(?<!\\)\$', 1),  # $
-    }
-    pattern, closer_len = closer_for[kind]
-
-    match = re.search(pattern, text[cut_pos:])
-    if match is not None and match.start() <= max_extension:
-        return cut_pos + match.start() + closer_len
-
-    # Can't extend — roll back to before the opener so the truncated text
-    # is at least well-formed (no half-equation).
-    return open_pos
-
-
-def truncate_at_sentence(text: str, max_len: int) -> str:
-    """Truncate at sentence boundary, not mid-word, and math-safe.
-
-    Finds the last sentence-ending punctuation before ``max_len``. If found
-    at >40% of content, truncates there. Falls back to word boundary when
-    no sentence boundary exists. Always preserves complete math regions —
-    never leaves ``\\[`` without ``\\]`` or ``$`` without matching ``$``.
-
-    Special handling:
-    - Embedded images (base64): uses higher limit to preserve integrity.
-    - Answer/Key Insight sections: if truncation would drop trailing
-      structural headers, they are appended after the truncated body.
-    - Math regions: if the chosen cut falls inside ``\\[...\\]``, ``$...$``,
-      ``$$...$$``, or ``\\(...\\)``, the cut is extended to include the
-      closing delimiter (up to 400 chars) or rolled back to before the
-      opener.
-    """
-    # If content has embedded images, use higher limit to preserve them
-    if 'data:image' in text and 'base64' in text:
-        max_len = max(max_len, 15000)  # Allow up to 15KB for image content
-
-    if len(text) <= max_len:
-        return text
-    truncated = text[:max_len]
-
-    # Don't truncate in the middle of an HTML img tag
-    if '<img ' in truncated and '</img>' not in truncated and '>' not in truncated[truncated.rfind('<img'):]:
-        # Find the end of the last complete img tag before max_len
-        last_img_end = truncated.rfind('>')
-        if last_img_end > max_len * 0.5:
-            truncated = truncated[:last_img_end + 1]
-
-    # Try sentence boundary (40% threshold - was 60%)
-    result = None
-    cut_pos: int | None = None
-    for punct in ['. ', '! ', '? ', '.\n', '!\n', '?\n']:
-        last_boundary = truncated.rfind(punct)
-        if last_boundary > max_len * 0.4:
-            cut_pos = last_boundary + 1
-            break
-
-    if cut_pos is None:
-        # Fallback: word boundary (don't cut mid-word)
-        last_space = truncated.rfind(' ')
-        if last_space > max_len * 0.8:
-            cut_pos = last_space
-            ellipsis = '...'
-        else:
-            # Last resort: hard truncate
-            cut_pos = max_len
-            ellipsis = '...'
-    else:
-        ellipsis = ''
-
-    # Math-safety adjustment: never leave a math region unclosed.
-    safe_cut = _extend_to_close_math(text, cut_pos)
-    if safe_cut != cut_pos:
-        # When math extension is applied, drop the ellipsis — the card ends
-        # with a complete equation which is a natural terminator.
-        ellipsis = ''
-        cut_pos = safe_cut
-
-    result = text[:cut_pos].strip()
-    if ellipsis and not result.endswith(ellipsis):
-        result = result + ellipsis
-
-    # Preserve trailing Answer/Key Insight sections lost to truncation.
-    # These headers are always at the END of solution blocks and are the
-    # most important part for the solution quality audit.
-    result = _restore_trailing_headers(text, result)
-
-    return result
-
-
-def _restore_trailing_headers(full_text: str, truncated: str) -> str:
-    """Append Answer/Key Insight sections from full_text if truncation dropped them.
-
-    Only appends sections that exist in full_text but not in truncated.
-    Each restored section is capped at 300 chars to keep cards reviewable.
-    """
-    headers_to_check = [
-        (re.compile(r'Answer\s*:', re.IGNORECASE), 'Answer'),
-        (re.compile(r'Key\s+Insight\s*:', re.IGNORECASE), 'Key Insight'),
-    ]
-
-    appended: list[str] = []
-    for pattern, label in headers_to_check:
-        if pattern.search(truncated):
-            continue  # Already present
-        match = pattern.search(full_text)
-        if not match:
-            continue  # Not in source either
-
-        # Extract from the header to the next header or end of text
-        start = match.start()
-        # Find the start of the next structural header after this one
-        next_header = re.search(
-            r'\n\s*(?:Answer\s*:|Key\s+Insight\s*:|Approach\s*:)',
-            full_text[match.end():],
-            re.IGNORECASE,
-        )
-        if next_header:
-            section = full_text[start:match.end() + next_header.start()].strip()
-        else:
-            section = full_text[start:].strip()
-
-        # Cap section length to keep cards reviewable
-        if len(section) > 300:
-            # Truncate at last sentence within 300 chars
-            cut = section[:300]
-            last_period = cut.rfind('. ')
-            if last_period > 100:
-                section = cut[:last_period + 1]
-            else:
-                section = cut.rstrip() + '...'
-
-        appended.append(section)
-
-    if appended:
-        return truncated + '\n\n' + '\n\n'.join(appended)
-    return truncated
+    length = len(_DATA_URI_RE.sub('', text))
+    if length > limit:
+        _long_field_warnings.append((card_id, field, length, limit))
+    return text
 
 
 def extract_volume_chapter(filepath: Path) -> tuple[str, str]:
@@ -727,6 +578,25 @@ def extract_volume_chapter(filepath: Path) -> tuple[str, str]:
     return volume, chapter
 
 
+def id_scope(filepath: Path, volume: str) -> tuple[str, str]:
+    """The ``{volume}-{chapter}`` parts of a file's card IDs.
+
+    ``01_m1_intro.tex`` → ``m1``, ``1``; an appendix ``C_glossary.tex`` → ``app``, ``c``;
+    in a multi-volume guide the real volume replaces the module
+    (``vol1_x/chapters/04_y.tex`` → ``vol1``, ``4``).
+    """
+    numbered = re.match(r'(\d+)(?:_m(\d+)(?=_|$))?', filepath.stem)
+    appendix = re.match(r'([A-Za-z])(?:_|$)', filepath.stem)
+    if numbered:
+        chapter = str(int(numbered.group(1)))
+        own = f"m{int(numbered.group(2) or chapter)}"
+    elif appendix:
+        chapter, own = appendix.group(1).lower(), 'app'
+    else:
+        chapter, own = re.sub(r'[^A-Za-z0-9]+', '_', filepath.stem).strip('_').lower()[:20] or '0', 'm0'
+    return (volume if volume != 'vol0' else own), chapter
+
+
 def _textcite_short(m: re.Match) -> str:
     """\\textcite{key,...} → ' Surname (Year)' for author+year keys, else ''."""
     names = []
@@ -737,20 +607,394 @@ def _textcite_short(m: re.Match) -> str:
     return (' ' + ' and '.join(names)) if names else ''
 
 
+# ── Cross-references ────────────────────────────────────────────────────────
+# A card has no numbered targets, so a reference becomes a neutral noun phrase
+# ("Module 3", "the Module 8 equation") and never the raw label text. Labels carry
+# the module number (``ch:M3``, ``sec:m3-groups``); without one the phrase is generic.
+_XREF_CMD = r'\\(?:[Cc]ref|autoref|eqref|nameref|pageref|ref)\*?\{([^{}]*)\}'
+# A noun that names the target and travels with the reference: "Section~\ref{..}", "Eqs.~\eqref{..}".
+_XREF_WORD = (
+    r'(?:[Cc]h(?:apters?|s?\.?)|[Mm]odules?|[Ss]ec(?:tions?|s?\.?)|[Ff]ig(?:ures?|s?\.?)|[Tt]ab(?:les?|s?\.)|[Tt]bl\.'
+    r'|[Aa]pp(?:endi(?:x|ces)|\.)|[Ee]q(?:uations?|s?\.?)|[Aa]lg(?:orithms?|\.)|[Tt]heorems?|[Tt]hm\.|[Dd]efinitions?'
+    r'|[Dd]ef\.|[Pp]ropositions?|[Pp]rop\.|[Ll]emmas?|[Cc]orollar(?:y|ies)|[Ll]istings?|[Pp]ages?|pp?\.'
+    r'|Problems?|Examples?|Exercises?|Parts?)'
+)
+_XREF_BARE = rf'(?:\\S\s*|§\s*)?{_XREF_CMD}'
+_XREF_ONE = rf'(?:(?<![A-Za-z]){_XREF_WORD}\s+|\\S\s*|§\s*)?{_XREF_CMD}'
+# A list or a range of references. A bare comma joins only a reference with no noun of its
+# own: in "Unlike Figure~\ref{a}, Figure~\ref{b} uses ..." the comma ends a clause.
+_XREF_SEQ_RE = re.compile(
+    rf'{_XREF_ONE}(?:(?:\s*(?:--|–|/)|\s*,\s+(?:and|to)|\s+(?:and|to))\s*{_XREF_ONE}|\s*,\s*{_XREF_BARE})*'
+)
+_XREF_PAREN_RE = re.compile(
+    rf'(\s*)([(\[])((?:(?:see(?:\s+also)?|cf\.?|from|in|via|per|recall)\s+)?)({_XREF_SEQ_RE.pattern})\s*[)\]]',
+    re.IGNORECASE,
+)
+# "Eq.~(\ref{eq:loss})": the number in parentheses is the reference itself.
+_XREF_WORD_PAREN_RE = re.compile(rf'(?<![A-Za-z])({_XREF_WORD})[~ ]*\(\s*({_XREF_CMD})\s*\)')
+_XREF_NEXT_PAREN_RE = re.compile(rf'({_XREF_CMD})([~ ]*(?:--|–|,|,?[~ ]+and|,?[~ ]+to)[~ ]*)\(\s*({_XREF_CMD})\s*\)')
+_XREF_KIND = {
+    'eq': 'equation', 'fig': 'figure', 'tab': 'table', 'tbl': 'table', 'alg': 'algorithm', 'def': 'definition',
+    'prop': 'proposition', 'thm': 'theorem', 'lem': 'lemma', 'cor': 'corollary', 'lst': 'listing',
+    'prob': 'problem', 'ex': 'example', 'exer': 'exercise',
+}
+
+
+def _xref_phrase(label: str) -> str:
+    prefix, _, name = label.strip().partition(':')
+    num = re.match(r'(?:tf-)?[Mm]0*(\d+)(?![A-Za-z0-9])', name)
+    prefix = prefix.lower()
+    if prefix in _XREF_KIND:
+        kind = _XREF_KIND[prefix]
+        return f"the Module {num.group(1)} {kind}" if num else f"the {kind}"
+    if prefix.startswith('app'):
+        return "the appendix"
+    if num:
+        return f"Module {num.group(1)}"
+    return "the chapter" if prefix in ('ch', 'chap', 'sec', 'subsec', 'part') else "the guide"
+
+
+# An ``\eqref`` with no noun of its own is one of two things. After a noun phrase it is a
+# bare "(5.3)" in apposition ("the DPO loss \eqref{..}") and is dropped. After one of these
+# words, at the start of a sentence or after a comma it is the object or subject of the
+# phrase ("substituting into \eqref{..}", "This recovers \eqref{..}.") and is named.
+_XREF_GOVERNOR_RE = re.compile(
+    r'(?:\b(?:from|in|into|of|by|to|via|with|per|under|at|on|as|than|like|unlike|and|or|but|not|both|either'
+    r'|that|since|because|when|if|where|while|whether|then|so|is|are|was|does|do|see|recall|use|uses|using'
+    r'|apply|applies|applying|plug|substitut(?:e|es|ing)|combin(?:e|es|ing)|compar(?:e|es|ing)|consider|check'
+    r'|differentiat(?:e|ing)|integrat(?:e|ing)|evaluat(?:e|ing)|expand(?:ing)?|rewrit(?:e|ing)|solv(?:e|ing)'
+    r'|yields?|gives?|recovers?|reproduces?|satisf(?:y|ies)|impl(?:y|ies)|becomes?|obtain(?:s|ing)?'
+    r'|equations?|eqs?\.?)|^|[.!?:;,(]\s*|\n[ \t]*\n|\\item)\s*$', re.IGNORECASE
+)
+_PAREN_GOVERNOR_RE = re.compile(
+    r'\b(?:from|in|into|of|by|to|via|with|using|substitut(?:e|es|ing)|combin(?:e|es|ing)|and|or)\s*$', re.IGNORECASE
+)
+_DETERMINER_END_RE = re.compile(r"(?:\b(?:the|this|that|these|those|our|its|their|each|every)|'s)\s+$", re.IGNORECASE)
+_MODIFIED_NOUN_END_RE = re.compile(r'\b(?:the|this|that|our|its|an?)\s+(?:[\w-]+\s+){1,3}$', re.IGNORECASE)
+_SENTENCE_START_RE = re.compile(
+    r'(?:^\s*|[.!?][}\'"”’)\]]*\s+|:\}\s*|\n[ \t]*\n\s*|\\item\s*(?:\[[^\]]*\]\s*)?|\\(?:begin|end)\{[^{}]*\}\s*|\*\*\s+|\n\s*-\s+)$')
+
+
+def _word_kind(word: str) -> str | None:
+    """The kind of target a lead noun names ("Eqs." is an equation); None for a place (chapter, section)."""
+    w = word.lower()
+    for stem, kind in (('eq', 'equation'), ('fig', 'figure'), ('tab', 'table'), ('tbl', 'table'), ('alg', 'algorithm'),
+                       ('theorem', 'theorem'), ('thm', 'theorem'), ('def', 'definition'), ('prop', 'proposition'),
+                       ('lem', 'lemma'), ('cor', 'corollary'), ('listing', 'listing'), ('prob', 'problem'),
+                       ('example', 'example'), ('exercise', 'exercise')):
+        if w.startswith(stem):
+            return kind
+    return None
+
+
+def _target_kind(ref: re.Match) -> str | None:
+    if ref.group(0).startswith('\\eqref'):
+        return 'equation'
+    return _XREF_KIND.get(ref.group(1).split(',')[0].strip().partition(':')[0].lower())
+
+
+def _xref_word_paren(m: re.Match) -> str:
+    r'''"Eq.~(\ref{eq:a})": the parentheses belong to the number. After a lowercase noun of another kind they hold an
+    aside: "The algorithm (\cref{ch:M1}) is linear." '''
+    word, ref = m.group(1), m.group(2)
+    kind = _word_kind(word)
+    if word[0].isupper() or (kind and kind == _target_kind(re.match(_XREF_CMD, ref))):
+        return f'{word} {ref}'
+    return m.group(0)
+
+
+def _xref_next_paren(m: re.Match) -> str:
+    "The second number of a range or pair whose first is already bare and led by a noun."
+    led = re.search(rf'(?<![A-Za-z]){_XREF_WORD}[~ ]+$', m.string[:m.start()]) or re.search(
+        rf'{_XREF_CMD}[~ ]*(?:--|–|,|,?[~ ]+and|,?[~ ]+to)[~ ]*$', m.string[:m.start()])
+    return f'{m.group(1)}{m.group(3)}{m.group(4)}' if led else m.group(0)
+
+
+def _xref_paren(m: re.Match) -> str:
+    r"""A reference in parentheses is an aside and is dropped: "(see \cref{ch:M3})".
+
+    Two are not asides: an ``\item[\ref{..}]`` label, and an equation number that the
+    sentence needs ("Substituting (\ref{eq:a}) into (\ref{eq:b}) gives ...").
+    """
+    space, bracket, intro, seq = m.group(1), m.group(2), m.group(3), m.group(4)
+    before = m.string[:m.start()]
+    if bracket == '[':
+        return m.group(0) if re.search(r'\\item\s*$', before) else ''
+    equation = re.fullmatch(r'\\eqref\*?\{[^{}]*\}|\\ref\*?\{\s*eq:[^{}]*\}', seq.strip())
+    if equation and not intro and _PAREN_GOVERNOR_RE.search(before[-40:]):
+        return f"{space or ' '}\\ref{{{re.search(_XREF_CMD, seq).group(1)}}}"
+    return ''
+
+
+def _expand_xref_seq(m: re.Match) -> str:
+    src, before = m.group(0), m.string[:m.start()]
+    refs = list(re.finditer(_XREF_CMD, src))
+    possessive = bool(re.search(r"'s\s+$", before))
+    if src.lstrip().startswith('\\eqref') and not possessive and not _XREF_GOVERNOR_RE.search(before[-40:]):
+        return ''
+    items: list[str] = []            # one phrase per target; a range is "A to B"
+    for i, ref in enumerate(refs):
+        ranged = bool(i and re.search(r'--|–|\bto\b', src[refs[i - 1].end():ref.start()]))
+        for label in filter(str.strip, ref.group(1).split(',')):
+            phrase = _xref_phrase(label)
+            if ranged and items:
+                first = items[-1].split(' to ')[0]
+                if phrase != first:
+                    items[-1] = f"{first} to {phrase}"
+                ranged = False
+            elif phrase not in items:
+                items.append(phrase)
+    if not items:
+        return ''
+    word = re.match(rf'({_XREF_WORD})\s', src)
+    if word and word.group(1)[0].islower() and _MODIFIED_NOUN_END_RE.search(before):
+        kind = _word_kind(word.group(1))
+        if items == ['the guide'] or (kind and all(kind == _target_kind(ref) for ref in refs)):
+            return word.group(1)     # "the Bellman equation \eqref{..}": the noun phrase already names it
+        if len(refs) == 1:
+            return f"{word.group(1)} {items[0]}"   # "the same table \cref{ch:M2} uses": the noun is prose
+    if _DETERMINER_END_RE.search(before) and items[0].startswith('the '):
+        items[0] = items[0][4:]
+    out = items[0] if len(items) == 1 else ', '.join(items[:-1]) + ' and ' + items[-1]
+    if _SENTENCE_START_RE.search(before):
+        out = out[0].upper() + out[1:]
+    return out
+
+
+# The heading of a worked step. Not one: "from \textbf{Step 1} into ..." (a mention, in
+# the middle of a sentence), a table cell, an \item[..] label.
+_STEP_RE = re.compile(r'[ \t]*\\textbf\s*\{(?=\s*Step\s+\d)')
+
+
+# Listings are literal text. Held aside before any pass reads them as LaTeX: the passes
+# ended a line at its "%" (``x % 2`` became ``x``), made ``--flag`` a dash and ``''`` a
+# quotation mark, and dropped ``~``. The value is the language of the fence.
+_LISTING_LANGS = {'verbatim': '', 'Verbatim': '', 'lstlisting': '', 'minted': '', 'pycode': 'python',
+                  'bashcode': 'bash', 'sqlcode': 'sql', 'jsoncode': 'json'}
+_LISTING_RE = re.compile(
+    r'\\begin\{(?P<env>' + '|'.join(_LISTING_LANGS) + r')(?P<star>\*?)\}'
+    r'(?P<opt>\[(?:[^\[\]{}]|\{(?:[^{}]|\{[^{}]*\})*\}|\[[^\[\]]*\])*\])?(?:[ \t]*(?P<arg>\{[^{}\n]*\}))?'
+    r'(?P<code>(?s:.*?))\\end\{(?P=env)(?P=star)\}')
+
+
+def _listing_fence(m: re.Match) -> str:
+    """The listing ``m`` as a markdown fence, its lines as written."""
+    code, lang = m.group('code'), _LISTING_LANGS[m.group('env')]
+    if m.group('env') == 'minted':
+        lang = (m.group('arg') or '{}')[1:-1]
+    elif m.group('env') == 'lstlisting':
+        named = re.search(r'language=\{?(\w+)', m.group('opt') or '')
+        lang = named.group(1).lower() if named else ''
+    elif m.group('arg'):             # verbatim and the \newminted environments take no argument
+        code = m.group('arg') + code
+    if m.group('env') == 'verbatim':   # and verbatim no option
+        code = (m.group('opt') or '') + code
+    lines = [line.rstrip() for line in code.split('\n')]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    # A listing can hold a fence of its own (a prompt template with ```json in it).
+    fence = '`' * max([3, *(len(run) + 1 for run in re.findall(r'`{3,}', code))])
+    return f'{fence}{lang}\n' + textwrap.dedent('\n'.join(lines)) + f'\n{fence}'
+
+
+# What is not read as LaTeX, in one scan from the left: a listing, ``\verb|..|``, an escape
+# (``\%`` is not a comment; in ``\\%`` the backslashes are a line break and the comment is
+# real), a comment. Whichever starts first wins, so a commented-out listing is a comment.
+_LITERAL_RE = re.compile(
+    _LISTING_RE.pattern + r'|\\(?:verb\*?|lstinline(?:\[[^\]]*\])?|mintinline(?:\[[^\]]*\])?\{[^{}]*\})(?P<delim>[^A-Za-z0-9\s*{])(?P<content>[^\n]+?)(?P=delim)'
+    r'|\\(?:url|nolinkurl|path)\*?(?P<mark>[^A-Za-z0-9\s*{])[^\n]*?(?P=mark)'
+    r'|\\(?:url|nolinkurl|path|href)\*?(?:\[[^\]]*\])?\{[^{}\n]*\}|\\.|(?P<comment>%[^\n]*)')
+
+
+def _strip_comments(text: str) -> str:
+    """``text`` without its TeX comments; listings and ``\\verb`` keep their ``%``."""
+    return _LITERAL_RE.sub(lambda m: '' if m.group('comment') else m.group(0), text)
+
+
+def _mark_steps(text: str) -> str:
+    r"""``\textbf{Step N: label}`` → ``**Step N: label**`` in a paragraph of its own.
+
+    Worked solutions are written as numbered steps. Unwrapping the bold made the
+    steps invisible to readers of a long back and to ``audit_atomicity``.
+    """
+    text = _strip_comments(text)
+    out, pos = [], 0
+    for m in _STEP_RE.finditer(text):
+        line = text[text.rfind('\n', 0, m.start()) + 1:m.start()]
+        line = re.sub(r'\\(?:noindent|par|(?:small|med|big)skip|[hv]space\*?\{[^{}]*\})(?![A-Za-z])\s*', '', line)
+        if line.strip() and not re.search(r'(?:[.!?:;]|\\\\(?:\[[^\]]*\])?|\\item)\s*$', line):
+            continue
+        span = _extract_balanced_braces(text, m.end() - 1)
+        if span is None or m.start() < pos:
+            continue
+        label = ' '.join(text[span[0]:span[1]].split())
+        out += [text[pos:m.start()].rstrip(), '\n\n' if text[:m.start()].strip() else '', f'**{label}**']
+        pos = span[1] + 1
+    return ''.join(out) + text[pos:]
+
+
+def _expand_substeps(text: str) -> str:
+    """``\\substep{label}{content}`` → ``**Step N: label**`` + content, with matched braces."""
+    out, pos, n = [], 0, 0
+    for m in re.finditer(r'\\substep\s*\{', text):
+        if m.start() < pos:
+            continue
+        label = _extract_balanced_braces(text, m.end() - 1)
+        body = _extract_balanced_braces(text, label[1] + 1) if label else None
+        if body is None:
+            continue
+        n += 1
+        out += [text[pos:m.start()], f"\n**Step {n}: {text[label[0]:label[1]]}**\n{text[body[0]:body[1]]}\n"]
+        pos = body[1] + 1
+    return ''.join(out) + text[pos:]
+
+
+def _strip_command_args(text: str, command: str, n: int, keep_last: bool = False) -> str:
+    """Remove every match of ``command`` and the ``n`` brace groups after it. With
+    ``keep_last`` the group that follows those is kept, without its braces."""
+    for m in reversed(list(re.finditer(command, text))):
+        end, inner = m.end(), None
+        for k in range(n + keep_last):
+            opening = re.compile(r'\s*\{').match(text, end)
+            span = _extract_balanced_braces(text, opening.end() - 1) if opening else None
+            if span is None:
+                break
+            end, inner = span[1] + 1, (text[span[0]:span[1]] if k == n else inner)
+        text = text[:m.start()] + (inner or '') + text[end:]
+    return text
+
+
+_SOLUTION_RE = re.compile(r'\\begin\{solution\}(.*?)\\end\{solution\}', re.DOTALL)
+_missing_solution_warnings: list[str] = []
+
+
+def _own_solution(body: str, rest: str, window: int, where: str) -> tuple[str, str | None]:
+    r"""(body without its solution, the solution or None) of a problem.
+
+    The solution is inside the problem, or the next block after it. Any solution that
+    comes after another problem or vignette has opened belongs to that one: without the
+    check a problem with no solution took the next problem's answer.
+    """
+    inside = _SOLUTION_RE.search(body)
+    if inside:
+        return (body[:inside.start()] + body[inside.end():]).strip(), inside.group(1).strip()
+    after = _SOLUTION_RE.search(rest[:window])
+    if after and not re.search(r'\\begin\{(?:problem|problembox|vignette|drill|exercise|checkpoint)\}', rest[:after.start()]):
+        return body, after.group(1).strip()
+    _missing_solution_warnings.append(where)
+    return body, None
+
+
+_FORMAT_CMD_RE = re.compile(r'\\(textbf|textit|emph|texttt|code|underline|textsc|textrm)\{')
+_CODE_CMD_RE = re.compile(r'\\(?:texttt|code)\{')
+# Macros that set nothing. TeX skips the spaces after a control word, so
+# ``\texttt{a()}\allowbreak .b()`` is "a().b()".
+_NO_OUTPUT_RE = re.compile(
+    r'\\(?:allowbreak|nobreak|noindent|relax|leavevmode|linebreak|nolinebreak|sloppy|fussy|protect)(?![A-Za-z])'
+    r'(?:\{\}|[ \t]*)')
+
+
+def _hold_code_ligatures(text: str) -> str:
+    r"""Keep runs of hyphens, and an empty string, inside ``\texttt{..}`` as typed.
+
+    The monospace font has no dash ligature, so the PDF shows ``--strict`` and ``end=''``;
+    the text passes would make them ``–strict`` and ``end="``. ``\texttt{``quoted''}``
+    still becomes a quotation mark pair.
+    """
+    for m in reversed(list(_CODE_CMD_RE.finditer(text))):
+        span = _extract_balanced_braces(text, m.end() - 1)
+        if span is None:
+            continue
+        content = re.sub(r'-(?:\{\}-)+', lambda run: run.group(0).replace('{}', ''), text[span[0]:span[1]])
+        content = re.sub(r'-{2,}', lambda run: '\x01HYPHEN\x02' * len(run.group(0)), content)
+        if '``' not in content:
+            content = content.replace("''", '\x01APOS\x02\x01APOS\x02')
+        text = text[:span[0]] + content + text[span[1]:]
+    return text
+
+
+def _unwrap_formatting(text: str, unwrap_texttt) -> str:
+    """Replace ``\\textbf{…}`` and friends by their content, innermost first, matching braces.
+
+    Matching braces (rather than ``[^{}]*``) is what keeps ``\\textbf{a {b} c}`` from
+    leaving a stray ``}`` behind.
+    """
+    for m in reversed(list(_FORMAT_CMD_RE.finditer(text))):
+        span = _extract_balanced_braces(text, m.end() - 1)
+        if span is None:
+            continue
+        content = text[span[0]:span[1]]
+        if m.group(1) in ('texttt', 'code'):
+            content = unwrap_texttt(content)
+        # ``\noindent\textbf{How}``: without a space the macro before would swallow the word.
+        glue = ' ' if content[:1].isalnum() and re.search(r'\\[a-zA-Z]+$', text[max(0, m.start() - 40):m.start()]) else ''
+        text = text[:m.start()] + glue + content + text[span[1] + 1:]
+    return text
+
+
+# Spaces before punctuation are residue of stripped citations and footnotes, but a
+# space before ``.env``, ``:param``, ``..`` or ``::std`` is a word break: only close
+# up when the punctuation ends a word.
+_PUNCT_END = r'(?=[\s)\]}"\'”’*—–]|$)'
+_CITE = r'\\(?:[Pp]aren|[Aa]uto|[Ff]oot|[Ff]ull)?cite[a-z]*\*?(?:\[[^\]]*\]){0,2}\{[^}]*\}'
+
+
+# Text-mode symbol macros: the generic command strip deleted the character with the
+# command ("\textless N\textgreater" became "N"). "~" waits behind a sentinel, since a
+# bare one is a tie. TeX skips the spaces after a control word.
+_TEXT_SYMBOLS = {
+    'textless': '<', 'textgreater': '>', 'textasciitilde': '\x01TILDE\x02', 'textasciicircum': '^', 'texttimes': '×',
+    'textdegree': '°', 'textbar': '|', 'textquotesingle': "'", 'textunderscore': '\x01USCORE\x02', 'textbullet': '•',
+    'textbackslash': '\x01BACKSLASH\x02', 'textdollar': '\x01DOLLAR\x02',
+}
+_TEXT_SYMBOL_RE = re.compile(r'\\(' + '|'.join(_TEXT_SYMBOLS) + r')(?![A-Za-z])(?:\{\}|[ \t]*(?:\n[ \t]*(?=\S))?)')
+# A rule is a blank to fill in, unless it spans the line (a separator) or has no width (a strut).
+_RULE_RE = re.compile(r'\\rule(?:\[[^\]]*\])?\{([^{}]*)\}\{[^{}]*\}')
+
+
+def _rule(m: re.Match) -> str:
+    return '' if re.search(r'width|^\s*0(?:\.0*)?(?:pt|em|ex|cm|mm)?\s*$', m.group(1)) else '____'
+
+
+def _inline_code(code: str) -> str:
+    "``code`` as a markdown code span: in more backticks than any run inside it holds."
+    tick = '`' * (max([0, *map(len, re.findall(r'`+', code))]) + 1)
+    pad = ' ' if code.startswith('`') or code.endswith('`') else ''
+    return f'{tick}{pad}{code}{pad}{tick}'
+
+
 def clean_latex(text: str) -> str:
     """Clean LaTeX artifacts from text for card display."""
     # Handle tikzpicture environments first (render to embedded images)
     if has_tikzpicture(text):
         text = extract_and_render_tikz(text)
 
-    # CRITICAL: Protect escaped \% BEFORE removing comments
-    # This prevents "95\% confidence" from being truncated to "95"
-    text = text.replace(r'\%', '\x00PERCENT\x00')
+    # Listings and ``\verb|..|`` are literal text: held aside before any pass can read them
+    # as LaTeX (``\verb|\ldots|`` is seven characters, not an ellipsis; their % is no
+    # comment). A listing comes back as a fenced block at the end and a ``\verb`` as inline
+    # code, after the last pass that strips commands. Comments go in the same scan.
+    _listings: list[str] = []
+    _verbs: list[re.Match] = []
 
-    # Remove comments (unescaped % to end of line)
-    text = re.sub(r'%.*$', '', text, flags=re.MULTILINE)
+    def _hold_literal(m: re.Match) -> str:
+        if m.group('comment'):
+            return ''
+        if m.group('env'):
+            _listings.append(_listing_fence(m))
+            return f'\n\n\x01LISTING{len(_listings) - 1}\x02\n\n'
+        if m.group('delim'):
+            _verbs.append(m)
+            return f'\x01VERB{len(_verbs) - 1}\x02'
+        return m.group(0)
 
-    # NB: \% stays protected as the \x00PERCENT\x00 sentinel THROUGH math-region
+    text = _LITERAL_RE.sub(_hold_literal, text)
+
+    # Protect escaped \% through the pipeline (restored near the end).
+    text = text.replace(r'\%', '\x01PERCENT\x02')
+
+    # NB: \% stays protected as the \x01PERCENT\x02 sentinel THROUGH math-region
     # protection below; it is restored context-aware near the end of this function
     # (bare ``%`` in prose, ``\%`` inside math) so a percentage written inside
     # ``$...$`` is not flattened into a MathJax line comment.
@@ -765,34 +1009,31 @@ def clean_latex(text: str) -> str:
     #   \textbackslash    -> intended to render as a literal backslash `\` in
     #                        running text (e.g. "\n" escape in prompt templates).
     #   \# \_             -> symmetrical to \& for `#` and `_`.
-    # Null-byte sentinels are guaranteed not to appear in user content.
+    # Control-byte sentinels are guaranteed not to appear in user content. The opener and
+    # closer differ, so adjacent sentinels (``\_HASH\_``) cannot pair up with each other.
     # Restoration runs after the full pipeline, just before the final strip.
     # Order matters: \textbackslash first (so its \ cannot be eaten by other
     # escape patches), then the punctuation escapes.
     # LaTeX command-name tokenization swallows one space after the command,
     # so `\textbackslash n` renders as `\n` (not `\ n`). Consume the optional
     # trailing `{}` or a single whitespace char to match LaTeX's behavior.
-    text = re.sub(r'\\textbackslash(?:\{\}|[ \t])?', '\x00BACKSLASH\x00', text)
-    text = text.replace(r'\&', '\x00AMP\x00')
-    text = text.replace(r'\#', '\x00HASH\x00')
-    text = text.replace(r'\_', '\x00USCORE\x00')
-    text = text.replace(r'\{', '\x00LBRACE\x00')
-    text = text.replace(r'\}', '\x00RBRACE\x00')
+    text = _TEXT_SYMBOL_RE.sub(lambda m: _TEXT_SYMBOLS[m.group(1)], text)
+    text = text.replace(r'\&', '\x01AMP\x02')
+    text = text.replace(r'\#', '\x01HASH\x02')
+    text = text.replace(r'\_', '\x01USCORE\x02')
+    text = text.replace(r'\{', '\x01LBRACE\x02')
+    text = text.replace(r'\}', '\x01RBRACE\x02')
     # Protect escaped currency \$ BEFORE math-region protection (below) so it
     # cannot participate in $...$ / $$...$$ delimiter matching. The book idiom
     # ``\$$48$K`` (literal \$, then $48$ math, then K) otherwise forms a stray
     # ``$$`` digraph that mis-pairs the display/inline passes and leaks a
     # ``__MATH_REGION__`` placeholder. Restored context-aware near the end (bare
     # ``$`` in prose, ``\$`` inside math).
-    text = text.replace(r'\$', '\x00DOLLAR\x00')
+    text = text.replace(r'\$', '\x01DOLLAR\x02')
 
     # Sub-goal labels: \substep{label}{content} → **Step N: label**\ncontent
     # Must happen before general brace stripping
-    step_counter = [0]
-    def _replace_substep(m: re.Match) -> str:
-        step_counter[0] += 1
-        return f"\n**Step {step_counter[0]}: {m.group(1)}**\n{m.group(2)}\n"
-    text = re.sub(r'\\substep\{([^}]+)\}\{([^}]+)\}', _replace_substep, text)
+    text = _expand_substeps(text)
 
     # ════════════════════════════════════════════════════════════════════════
     # MATH PRESERVATION PIPELINE  (Stages A → B → C)
@@ -857,9 +1098,19 @@ def clean_latex(text: str) -> str:
 
     def _preserve_math(m: re.Match) -> str:
         _math_regions.append(m.group(0))
-        return f'__MATH_REGION_{len(_math_regions) - 1}__'
+        # ``\noindent$x$``: the placeholder starts with a word character, so without a
+        # space the macro before it would no longer end where TeX ends it.
+        glue = ' ' if re.search(r'\\[a-zA-Z]+$', m.string[max(0, m.start() - 40):m.start()]) else ''
+        return f'{glue}__MATH_REGION_{len(_math_regions) - 1}__'
 
+    # ``$\sim$$50$`` is two formulas that touch, not a display: read as one, or the ``$$`` pairs
+    # with the next such pair and the words between them become a formula.
+    touching = re.compile(r'(?<![\$\\])\$([^$\n]+)\$\$(?=\S)([^$\n]+)\$(?!\$)')
+    while (joined := touching.sub(r'$\1 \2$', text)) != text:
+        text = joined
     text = re.sub(r'\\\[.+?\\\]', _preserve_math, text, flags=re.DOTALL)
+    # ``\(..\)`` is inline math as much as ``$..$``: unprotected, ``\(\to\)`` came out as ``\( \)``.
+    text = re.sub(r'(?<!\\)\\\(.+?\\\)', _preserve_math, text, flags=re.DOTALL)
     text = re.sub(r'\$\$.+?\$\$', _preserve_math, text, flags=re.DOTALL)
     # Inline: single ``$...$`` not adjacent to another ``$`` or preceded by
     # backslash (which would be escaped currency). Multi-line inline math
@@ -877,8 +1128,27 @@ def clean_latex(text: str) -> str:
         _preserve_math, text, flags=re.DOTALL
     )
 
+    text = _RULE_RE.sub(_rule, text)   # after math: ``____`` in a formula is a subscript error
+    text = _NO_OUTPUT_RE.sub('', text)
+    text = _hold_code_ligatures(text)
+
+    # Thousands separator, before any command is unwrapped: ``\textbf{5{,}760}``
+    # would otherwise lose its closing brace's partner. (Math keeps its ``{,}``.)
+    text = text.replace('{,}', ',')
+
+    # Cross-references (before ``~``/dash rewriting so ranges and ties are visible).
+    text = re.sub(r'~(?=\\(?:[Cc]ref|autoref|eqref|nameref|pageref|ref|S)\b)', ' ', text)
+    text = re.sub(r'\\hyperref\[[^\]]*\]\{([^{}]*)\}', r'\1', text)
+    text = re.sub(r'~(?=\(\s*\\(?:[Cc]ref|autoref|eqref|ref)\b)', ' ', text)
+    text = _XREF_WORD_PAREN_RE.sub(_xref_word_paren, text)
+    while (joined := _XREF_NEXT_PAREN_RE.sub(_xref_next_paren, text)) != text:   # "Eqs. (1)--(2)"
+        text = joined
+    text = _XREF_PAREN_RE.sub(_xref_paren, text)
+    text = _XREF_SEQ_RE.sub(_expand_xref_seq, text)
+
     # Common LaTeX artifacts
     text = text.replace('``', '"').replace("''", '"')
+    text = re.sub(r"(?<![`\w])`(?=\S)([^`\n]{1,80}?)'(?!\w)", r"'\1'", text)
     text = re.sub(r'---', '—', text)
     text = re.sub(r'--', '–', text)
     text = re.sub(r'~', ' ', text)
@@ -890,7 +1160,7 @@ def clean_latex(text: str) -> str:
     text = re.sub(r'\\[ ,;\t\n]', ' ', text)
     text = re.sub(r'\\!', '', text)
 
-    # (escaped currency ``\$`` was already protected as the \x00DOLLAR\x00
+    # (escaped currency ``\$`` was already protected as the \x01DOLLAR\x02
     # sentinel above, BEFORE math-region protection — see the escape block.)
 
     # Math commands - convert before handling dollar signs
@@ -967,84 +1237,31 @@ def clean_latex(text: str) -> str:
     text = re.sub(r'\\lambda\b', 'λ', text)
     text = re.sub(r'\\pi\b', 'π', text)
 
-    # === \cref / \Cref → human-readable cross-references ===
-    # ``\cref{def:tf-softmax}`` → ``(Definition: softmax)``. The label prefix
-    # (``def``, ``prop``, ``thm``, …) maps to an English word; the rest of
-    # the label becomes the target name with ``tf-`` prefix stripped and
-    # hyphens converted to spaces. Falls back to bare label if unrecognized.
-    _label_prefix = {
-        'def': 'Definition', 'prop': 'Proposition', 'thm': 'Theorem',
-        'eq': 'Equation', 'fig': 'Figure', 'sec': 'Section',
-        'ch': 'Chapter', 'lem': 'Lemma', 'cor': 'Corollary',
-        'alg': 'Algorithm', 'proof': 'Proof', 'tab': 'Table',
-    }
-
-    def _expand_cref(match: re.Match) -> str:
-        label = match.group(1)
-        if ':' in label:
-            prefix, name = label.split(':', 1)
-            readable = name.replace('tf-', '').replace('-', ' ')
-            return f"{_label_prefix.get(prefix, prefix)} {readable}"
-        return label
-
-    text = re.sub(r'\\[Cc]ref\{([^}]+)\}', _expand_cref, text)
-
-    # === \eqref / \ref → human-readable equation cross-references ===
-    # ``\eqref{eq:ppo-clip}`` → ``(Eq. ppo-clip)``. The ``eq:`` prefix is
-    # stripped since the whole cross-reference is to an equation by
-    # construction. Falls back to the bare label if no ``eq:`` prefix.
-    def _expand_eqref(match: re.Match) -> str:
-        label = match.group(1)
-        if label.startswith('eq:'):
-            return f"(Eq. {label[3:]})"
-        return f"(Eq. {label})"
-
-    text = re.sub(r'\\eqref\{([^}]+)\}', _expand_eqref, text)
-    # Bare \ref{...} to equation labels: convert to (Eq. name) as well.
-    # Non-eq refs (e.g. \ref{sec:foo}) become plain (name) — less ambiguous
-    # than dropping to empty string like the old behavior.
-    def _expand_ref(match: re.Match) -> str:
-        label = match.group(1)
-        if ':' in label:
-            prefix, name = label.split(':', 1)
-            readable = {'eq': 'Eq.', 'sec': '§', 'fig': 'Fig.',
-                        'ch': 'Ch.', 'tbl': 'Tbl.', 'tab': 'Tbl.',
-                        'alg': 'Alg.', 'thm': 'Thm.', 'lem': 'Lem.',
-                        'prop': 'Prop.', 'def': 'Def.', 'cor': 'Cor.'
-                        }.get(prefix, prefix)
-            return f"({readable} {name})"
-        return f"({label})"
-
-    text = re.sub(r'\\ref\{([^}]+)\}', _expand_ref, text)
-
     # Handle simple inline math (just remove dollar signs for simple expressions)
     text = re.sub(r'\$([^$\\]+)\$', r'\1', text)
     # Remove remaining dollar signs from math mode
     text = re.sub(r'\$', '', text)
 
-    # (currency \x00DOLLAR\x00 is restored context-aware near the end, together
-    # with the \x00PERCENT\x00 sentinel.)
+    # (currency \x01DOLLAR\x02 is restored context-aware near the end, together
+    # with the \x01PERCENT\x02 sentinel.)
 
-    def _texttt_replace(match: "re.Match[str]") -> str:
-        """Preserve \\texttt{} content as inline code when it contains characters
-        that genanki will HTML-escape (``<``, ``>``, ``|``, ``&``). Otherwise
-        unwrap to plain text."""
-        content = match.group(1)
-        if any(c in content for c in "<>|&"):
-            # Wrap in backticks so genanki renders it inside <code>...</code>,
-            # which preserves the characters literally rather than escaping them.
-            return f"`{content}`"
-        return content
+    def _texttt_replace(content: str) -> str:
+        r"""``\texttt{}`` content as inline code when a later pass or the deck converter
+        would read its characters as markup (``<``, ``|``, a backslash, ``--``, ``''``).
+        Otherwise unwrapped to plain text."""
+        # The content is still LaTeX: its ``\ldots`` is an ellipsis (a ``\verb``'s is not).
+        content = re.sub(r'\\(?:ldots|dots|textellipsis)(?![A-Za-z])(?:\{\})?', '…', content)
+        markup = any(c in content for c in "<>|&") or re.search('\x01(?:HYPHEN|APOS|BACKSLASH|AMP|TILDE)\x02', content)
+        if markup and not re.search('`|__MATH_REGION_|\x01VERB', content):
+            content = re.sub(r'\\(?:hspace\*?\{[^{}]*\}|q?quad(?![A-Za-z]))', ' ', content)
+            content = content.replace('\x01DOLLAR\x02', '\x01CODEDOLLAR\x02')   # nothing is escaped inside code
+            return '`' + re.sub(r'\s*\n\s*', ' ', content).strip() + '`'
+        # ``COPY . .`` and ``pip install -e .``: a space before punctuation is part of the
+        # code, not the residue of a stripped citation (see _PUNCT_END).
+        return re.sub(r' (?=[.,;:!?])', '\x01CODESPACE\x02', content)
 
-    # Remove formatting commands (keep content) - multiple passes for nested
-    for _ in range(3):  # Handle nested formatting
-        text = re.sub(r'\\textbf\{([^{}]*)\}', r'\1', text)
-        text = re.sub(r'\\textit\{([^{}]*)\}', r'\1', text)
-        text = re.sub(r'\\emph\{([^{}]*)\}', r'\1', text)
-        text = re.sub(r'\\texttt\{([^{}]*)\}', _texttt_replace, text)
-        text = re.sub(r'\\underline\{([^{}]*)\}', r'\1', text)
-        text = re.sub(r'\\textsc\{([^{}]*)\}', r'\1', text)
-        text = re.sub(r'\\textrm\{([^{}]*)\}', r'\1', text)
+    # Remove formatting commands (keep content)
+    text = _unwrap_formatting(text, _texttt_replace)
 
     # Clean up unclosed/orphan LaTeX commands
     text = re.sub(r'\\textbf\{', '', text)
@@ -1058,33 +1275,10 @@ def clean_latex(text: str) -> str:
     text = re.sub(r'\\end\{itemize\}', '', text)
     text = re.sub(r'\\begin\{enumerate\}(?:\[[^\]]*\])?', '', text)
     text = re.sub(r'\\end\{enumerate\}', '', text)
+    # ``\item[Label]`` first: the plain ``\item`` rewrite would strand the bracket.
+    text = re.sub(r'\\item\s*\[\s*\]\s*', r'\n- ', text)
+    text = re.sub(r'\\item\s*\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\s*', r'\n- **\1** ', text)
     text = re.sub(r'\\item\s*', '\n- ', text)
-
-    # ``\verb<delim>content<delim>`` — LaTeX inline-verbatim. The delimiter is
-    # any non-alphanumeric, non-space character. Convert to inline backticks
-    # so the content (often containing ``<>|``) survives downstream HTML
-    # processing intact. Use a backreference so we close on the same delimiter
-    # that opened the verb region.
-    def _verb_to_backticks(match: "re.Match[str]") -> str:
-        content = match.group("content")
-        # Pick a backtick wrapping that won't collide with any backticks in
-        # content. Single ` works for >99% of cases; double `` falls back when
-        # content has a single `.
-        if "`" not in content:
-            return f"`{content}`"
-        if "``" not in content:
-            return f"``{content}``"
-        return content  # extreme corner case — no safe wrap, just inline
-    text = re.sub(
-        r'\\verb(?P<delim>[^A-Za-z0-9 \t\n*])(?P<content>.+?)(?P=delim)',
-        _verb_to_backticks, text,
-    )
-    # ``\verb*`` is a starred variant that renders spaces as visible squares;
-    # for card output we treat it identically to ``\verb``.
-    text = re.sub(
-        r'\\verb\*(?P<delim>[^A-Za-z0-9 \t\n*])(?P<content>.+?)(?P=delim)',
-        _verb_to_backticks, text,
-    )
 
     # Code-like environments: wrap content in fenced code blocks so that
     # downstream HTML-escape passes don't mangle ``<``/``>`` (e.g. Cypher
@@ -1096,6 +1290,15 @@ def clean_latex(text: str) -> str:
             text, flags=re.DOTALL,
         )
 
+    # Table markup with arguments. The column specification nests braces
+    # (``{@{}lp{3cm}X@{}}``), so it is matched, not guessed at.
+    text = _strip_command_args(text, r'\\begin\{(?:tabularx|tabulary|tabular\*)\}(?:\[[^\]]*\])?', 2)
+    text = _strip_command_args(text, r'\\begin\{(?:tabular|longtable|array)\}(?:\[[^\]]*\])?', 1)
+    text = re.sub(r'\\end\{(?:tabular[xy*]?|longtable|array)\}', '', text)
+    text = _strip_command_args(text, r'\\(?:multicolumn|multirow)\*?', 2, keep_last=True)
+    text = _strip_command_args(text, r'\\(?:setlength|addtolength|renewcommand)(?:\[[^\]]*\])?', 2)
+    text = re.sub(r'\\cmidrule(?:\[[^\]]*\])?(?:\([^)]*\))?\{[^{}]*\}|\\cline\{[^{}]*\}|\\addlinespace(?:\[[^\]]*\])?', '', text)
+
     # Layout / formatting environments that carry no semantic weight in card
     # output. Without explicit handling, the extractor only strips the leading
     # ``\\begin{`` and trailing ``}``, leaving the bare environment name as
@@ -1103,7 +1306,7 @@ def clean_latex(text: str) -> str:
     # entirely so contents flow through unchanged.
     for env in (
         'sloppypar', 'quote', 'quotation',
-        'flushleft', 'flushright', 'center', 'tabular', 'tabularx',
+        'flushleft', 'flushright', 'center', 'compacttable',
     ):
         text = re.sub(rf'\\begin\{{{env}\}}(?:\[[^\]]*\])?(?:\{{[^{{}}]*\}})?', '', text)
         text = re.sub(rf'\\end\{{{env}\}}', '', text)
@@ -1111,14 +1314,12 @@ def clean_latex(text: str) -> str:
     # Description lists - convert [term:] description to **term:** description
     text = re.sub(r'\\begin\{description\}(?:\[[^\]]*\])?', '', text)
     text = re.sub(r'\\end\{description\}', '', text)
-    # Handle \item[Label] Description format
-    text = re.sub(r'\\item\[([^\]]+)\]\s*', r'\n**\1** ', text)
     # Handle - [Label:] Description format (alternative syntax)
     text = re.sub(r'-\s*\[([^\]]+):\]\s*', r'\n**\1:** ', text)
 
     # Remove other common LaTeX commands
     text = re.sub(r'\\label\{[^}]*\}', '', text)
-    # \ref{} is handled earlier by _expand_ref; no-op here
+    # \ref{} and friends were expanded earlier (_expand_xref_seq)
     # Citations. \textcite is part of the sentence ("proposed by \textcite{x}"),
     # so render an author+year key as "Surname (Year)"; other keys are dropped.
     # Every other variant (\cite, \parencite, \autocite, \footcite, optional
@@ -1129,10 +1330,9 @@ def clean_latex(text: str) -> str:
         r'[ \t~]*\\[Tt]extcite\*?(?:\[[^\]]*\]){0,2}\{([^}]*)\}',
         _textcite_short, text,
     )
-    text = re.sub(
-        r'[ \t~]*\\(?:[Pp]aren|[Aa]uto|[Ff]oot|[Ff]ull)?cite[a-z]*\*?(?:\[[^\]]*\]){0,2}\{[^}]*\}',
-        '', text,
-    )
+    # "et al.~\cite{x}." must not end in two full stops.
+    text = re.sub(r'(?<=\.)[ \t~]*' + _CITE + r'\.(?!\.)', '', text)
+    text = re.sub(r'[ \t~]*' + _CITE, '', text)
     text = re.sub(r'\\footnote\{[^}]*\}', '', text)
 
     # STAR story framework commands - convert to formatted headers
@@ -1173,6 +1373,11 @@ def clean_latex(text: str) -> str:
         r'(?:```[a-zA-Z]*\n.*?\n```|`[^`]+?`)',
         _preserve_code, text, flags=re.DOTALL,
     )
+
+    # Text symbols that the generic command strip would delete. After code is held
+    # aside: in a listing, ``\S+`` is a regular expression and ``\dots`` is source text.
+    text = re.sub(r'\\(?:ldots|dots|textellipsis)(?![A-Za-z])(?:\{\})?', '…', text)
+    text = re.sub(r'\\S(?![A-Za-z])(?:\{\}|[ ~]?)', '§', text)
 
     # Tables - convert simple tabular to readable format
     text = re.sub(r'\\begin\{table\}(\[[^\]]*\])?', '\n', text)  # table with optional placement
@@ -1227,6 +1432,9 @@ def clean_latex(text: str) -> str:
     # Be careful not to remove content - only commands with no arguments
     text = re.sub(r'\\[a-z]+\b(?!\{)', ' ', text)
 
+    # An environment nothing above knows: its name is not text
+    text = re.sub(r'\\(?:begin|end)\{[A-Za-z]+\*?\}(?:\[[^\]]*\])?', '', text)
+
     # Final aggressive cleanup for remaining LaTeX with arguments
     # This handles nested braces by matching outer braces repeatedly
     for _ in range(5):
@@ -1251,9 +1459,11 @@ def clean_latex(text: str) -> str:
 
     # Clean up artifacts left when citations / footnotes were stripped:
     # leading whitespace before terminal punctuation (e.g., ``task .`` → ``task.``)
-    text = re.sub(r' +([.,;:!?])', r'\1', text)
+    # "et al.~\cite{x}." leaves two full stops; a spaced ellipsis (". . .") is left alone.
+    text = re.sub(r'(?<!\. )\. +\.(?! *\.)' + _PUNCT_END, '.', text)
+    text = re.sub(r' +([.,;:!?])' + _PUNCT_END, r'\1', text)
     # Period stranded on its own line after a stripped citation
-    text = re.sub(r'\n\s*([.,;:!?])', r'\1', text)
+    text = re.sub(r'\n\s*([.,;:!?])' + _PUNCT_END, r'\1', text)
 
     # Escape bare < / > that originate from math subscripts (e.g. ``x_{<t}``).
     # Anki renders card bodies as HTML, so ``<t}`` is misparsed as an opening
@@ -1266,11 +1476,15 @@ def clean_latex(text: str) -> str:
     text = re.sub(r'(?<=[a-zA-Z0-9])\s*>(?=\s*[,.\])}])', '&gt;', text)  # n> ,
 
     # === RESTORE PROTECTED CODE BLOCKS ===
+    for i, fence in enumerate(_listings):
+        text = text.replace(f'\x01LISTING{i}\x02', fence)
+    for i, verb in enumerate(_verbs):
+        text = text.replace(f'\x01VERB{i}\x02', _inline_code(verb.group('content')))
     for i, region in enumerate(_code_regions):
         text = text.replace(f'__CODE_BLOCK_{i}__', region)
 
     # === RESTORE ESCAPED %/$ : bare in prose, escaped (``\%`` / ``\$``) in math ===
-    # The \x00PERCENT\x00 / \x00DOLLAR\x00 sentinels protected ``\%`` / ``\$`` through
+    # The \x01PERCENT\x02 / \x01DOLLAR\x02 sentinels protected ``\%`` / ``\$`` through
     # the whole pipeline (including math-region capture). HTML prose wants a literal
     # ``%`` / ``$``; MathJax wants ``\%`` / ``\$`` (a bare ``%`` is a comment, a bare
     # ``$`` a delimiter). The main text still hides math behind __MATH_REGION__
@@ -1279,27 +1493,49 @@ def clean_latex(text: str) -> str:
     # Currency stays escaped (\$) in the YAML: the deck converter pairs bare $ as
     # math delimiters, so a bare currency $ turned prose into math on the card.
     # convert_latex_to_anki renders an escaped \$ outside math as a literal $.
-    text = text.replace('\x00PERCENT\x00', '%').replace('\x00DOLLAR\x00', r'\$')
+    text = text.replace('\x01PERCENT\x02', '%').replace('\x01DOLLAR\x02', r'\$').replace('\x01CODESPACE\x02', ' ')
+    text = text.replace('\x01CODEDOLLAR\x02', '$')
+    text = text.replace('\x01TILDE\x02', '~').replace('\x01HYPHEN\x02', '-').replace('\x01APOS\x02', "'")
 
     # === RESTORE PROTECTED MATH REGIONS ===
     # Math stays as ``$...$`` / ``$$...$$`` / ``\[...\]`` in the YAML so
     # yaml_to_apkg.py can apply its MathJax delimiter conversion at export.
-    for i, region in enumerate(_math_regions):
-        region = region.replace('\x00PERCENT\x00', r'\%').replace('\x00DOLLAR\x00', r'\$')
+    for i, region in reversed(list(enumerate(_math_regions))):   # a region can hold an earlier one
+        # Escapes stay escaped in math: a bare ``{`` is an invisible group, a bare
+        # ``_`` a subscript, ``&`` a column break and ``#`` an error. (The deck
+        # converter de-escapes the arguments of \text and \texttt.)
+        for sentinel, escape in (('PERCENT', r'\%'), ('DOLLAR', r'\$'), ('LBRACE', r'\{'), ('RBRACE', r'\}'),
+                                 ('USCORE', r'\_'), ('HASH', r'\#'), ('AMP', r'\&')):
+            region = region.replace(f'\x01{sentinel}\x02', escape)
+        region = region.replace('\x01TILDE\x02', '~').replace('\x01BACKSLASH\x02', r'\backslash ')
+        region = re.sub('\x01VERB(\\d+)\x02', lambda v: _verbs[int(v.group(1))].group(0), region)
+        region = re.sub('\x01LISTING(\\d+)\x02', lambda v: _listings[int(v.group(1))], region)
+        # ``\text{`yes'}``: a backtick in a formula is an opening quote, and the deck reads it as code.
+        if '```' not in region:
+            region = re.sub(r'\\(?:text\w*|mbox)\{[^{}]*\}', lambda t: re.sub("``|''", '"', t.group(0)), region)
+            region = region.replace('`', "'")
         text = text.replace(f'__MATH_REGION_{i}__', region)
 
     # === RESTORE LATEX-LITERAL ESCAPE SENTINELS ===
     # Paired with the protection block near the top of this function.
-    text = text.replace('\x00BACKSLASH\x00', '\\')
-    text = text.replace('\x00AMP\x00', '&')
-    text = text.replace('\x00HASH\x00', '#')
-    text = text.replace('\x00USCORE\x00', '_')
-    text = text.replace('\x00LBRACE\x00', '{')
-    text = text.replace('\x00RBRACE\x00', '}')
+    text = text.replace('\x01BACKSLASH\x02', '\\')
+    text = text.replace('\x01AMP\x02', '&')
+    text = text.replace('\x01HASH\x02', '#')
+    text = text.replace('\x01USCORE\x02', '_')
+    text = text.replace('\x01LBRACE\x02', '{')
+    text = text.replace('\x01RBRACE\x02', '}')
 
     text = text.strip()
 
     return text
+
+
+def _title(raw: str) -> str:
+    r"""A title as it stands on a card: ``vs.\ Agents`` and ``16\,GB`` are not text. The card's ID
+    is made from the title as written, so cleaning the front leaves the ID alone."""
+    if not re.search(r"[\\~]|--|``|''", raw):
+        return raw
+    return ' '.join(clean_latex(raw).split())
 
 
 def extract_terms(content: str, source_file: str, volume: str, chapter: str, seen_ids: set) -> list[dict[str, Any]]:
@@ -1316,12 +1552,26 @@ def extract_terms(content: str, source_file: str, volume: str, chapter: str, see
     # 2-deep math braces (e.g. ``\varepsilon_{\mathrm{uncond}}``) failed to match
     # and was SILENTLY dropped (no warning, no ID collision). _extract_balanced_braces
     # handles arbitrary depth.
-    header = re.compile(r'\\term(?:\[([^\]]*)\])?\{([^}]+)\}\{')
+    # The name is balance-matched too: ``\term{\texttt{df.groupby}}{..}`` and
+    # ``\term{Cell State ($\mathbf{c}_t$)}{..}`` matched nothing and yielded no card
+    # (251 definitions in 27 guides on 2026-11-28).
+    header = re.compile(r'\\term(?![A-Za-z])(?:\[([^\]]*)\])?\{')
 
     for match in header.finditer(content):
         los_id = match.group(1)  # Optional LOS bracket (None if not present)
-        name = match.group(2).strip()
-        def_open = match.end() - 1  # index of the '{' opening the definition body
+        name_span = _extract_balanced_braces(content, match.end() - 1)
+        if name_span is None:
+            continue
+        name = content[name_span[0]:name_span[1]].strip()
+        opening = re.compile(r'\s*\{').match(content, name_span[1] + 1)
+        if not name or opening is None:
+            continue
+        shown = _title(name)
+        if '{' in name:  # formatting around or inside the name; math is kept as written
+            shown = name = clean_latex(name)
+        if not name:
+            continue
+        def_open = opening.end() - 1  # index of the '{' opening the definition body
         span = _extract_balanced_braces(content, def_open)
         if span is None:
             print(f"⚠️  \\term '{name}' has unbalanced definition braces — skipped")
@@ -1351,8 +1601,8 @@ def extract_terms(content: str, source_file: str, volume: str, chapter: str, see
         cards.append({
             'type': 'term',
             'id': card_id,
-            'front': f"Define: {name}",
-            'back': truncate_at_sentence(definition, 400),  # Increased from 300
+            'front': f"Define: {shown}",
+            'back': keep_full(definition, 400, card_id, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
             'tags': tags
@@ -1400,14 +1650,36 @@ def extract_redflags(content: str, source_file: str, volume: str, chapter: str, 
         cards.append({
             'type': 'redflag',
             'id': card_id,
-            'front': f"Warning: {title}",
-            'back': truncate_at_sentence(body, 500),
+            'front': f"Warning: {_title(title)}",
+            'back': keep_full(body, 500, card_id, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
             'tags': tags
         })
 
     return cards
+
+
+DIFFICULTY_SYNONYMS = {
+    'foundation': 'foundation', 'easy': 'foundation', 'basic': 'foundation',
+    'standard': 'standard', 'moderate': 'standard', 'medium': 'standard', 'intermediate': 'standard', 'core': 'standard',
+    'stretch': 'stretch', 'hard': 'stretch', 'advanced': 'stretch', 'challenge': 'stretch',
+}
+PROBLEM_KINDS = frozenset({'applied', 'conceptual', 'design'})  # what a problem asks for, not how hard it is
+_difficulty_warnings: list[str] = []
+
+
+def parse_difficulty(raw: str | None, where: str) -> tuple[str | None, str | None]:
+    """``(difficulty, kind)`` for a problem's third bracket; an unknown value warns (gt#37)."""
+    value = (raw or "").strip().lower()
+    if not value:
+        return None, None
+    if value in PROBLEM_KINDS:
+        return None, value
+    if value not in DIFFICULTY_SYNONYMS:
+        _difficulty_warnings.append(f"{where}: unknown difficulty {raw.strip()!r}, dropped")
+        return None, None
+    return DIFFICULTY_SYNONYMS[value], None
 
 
 def extract_problems(content: str, source_file: str, volume: str, chapter: str, seen_ids: set) -> list[dict[str, Any]]:
@@ -1441,34 +1713,23 @@ def extract_problems(content: str, source_file: str, volume: str, chapter: str, 
         else:
             # One bracket: [LOS] - first is LOS
             los_id = match.group(1) or ""
-        # Third bracket is difficulty (foundation|standard|stretch)
-        difficulty = (match.group(3) or "").strip().lower() or None
-        if difficulty and difficulty not in ("foundation", "standard", "stretch"):
-            difficulty = None  # Ignore invalid values
+        # Third bracket is difficulty (foundation|standard|stretch, or a synonym)
+        difficulty, kind = parse_difficulty(match.group(3), f"{source_file}, problem {los_id or '(no LOS)'}")
         # Fourth bracket is scaffolding level (full|partial|none) for WFP tracking
         scaffolding = (match.group(4) or "").strip().lower() or None
         if scaffolding and scaffolding not in ("full", "partial", "none"):
             scaffolding = None
         problem_text = match.group(5).strip()
 
-        # Look for solution immediately following the problem
-        # Search in the content after this problem ends
-        remaining_content = content[match.end():]
-
-        # Check if solution block exists within reasonable distance (next 15000 chars)
-        # Window increased from 8000 to handle long solutions with code blocks
-        solution_pattern = r'\\begin\{solution\}(.*?)\\end\{solution\}'
-        solution_match = re.search(solution_pattern, remaining_content[:15000], re.DOTALL)
-
-        # Skip problems without explicit solution blocks
-        if not solution_match:
+        # Skip problems without a solution of their own
+        problem_text, solution_text = _own_solution(
+            problem_text, content[match.end():], 15000, f"{source_file}: {los_id or '(untitled)'}")
+        if solution_text is None:
             continue
-
-        solution_text = solution_match.group(1).strip()
 
         # Clean up the text
         problem_clean = clean_latex(problem_text)
-        solution_clean = clean_latex(solution_text)
+        solution_clean = clean_latex(_mark_steps(solution_text))
 
         # Strip \companytags{} from problem text for ID generation
         problem_for_id = re.sub(r'\\companytags\{[^}]*\}', '', problem_clean)
@@ -1497,8 +1758,8 @@ def extract_problems(content: str, source_file: str, volume: str, chapter: str, 
         card = {
             'type': 'problem',
             'id': card_id,
-            'front': truncate_at_sentence(problem_clean, 800),   # Increased from 600
-            'back': truncate_at_sentence(solution_clean, 8000),  # high cap: keep multi-step worked solutions intact (a 2000 cut dropped mid-solution values + triggered a duplicate, truncated Answer block)
+            'front': keep_full(problem_clean, 800, card_id, 'front'),
+            'back': keep_full(solution_clean, 8000, card_id, 'back'),
             'los_id': los_id if los_id else None,
             'source': source_file,
             'tags': tags,
@@ -1506,6 +1767,8 @@ def extract_problems(content: str, source_file: str, volume: str, chapter: str, 
         if difficulty:
             card['difficulty'] = difficulty
             tags.append(f'difficulty:{difficulty}')
+        if kind:
+            tags.append(f'kind:{kind}')
         if scaffolding:
             card['scaffolding_level'] = scaffolding
             tags.append(f'scaffolding:{scaffolding}')
@@ -1516,22 +1779,15 @@ def extract_problems(content: str, source_file: str, volume: str, chapter: str, 
         title = match.group(1).strip()
         problem_text = match.group(2).strip()
 
-        # Look for solution immediately following the problembox
-        remaining_content = content[match.end():]
-
-        # Check if solution block exists within reasonable distance (next 15000 chars)
-        solution_pattern = r'\\begin\{solution\}(.*?)\\end\{solution\}'
-        solution_match = re.search(solution_pattern, remaining_content[:15000], re.DOTALL)
-
-        # Skip problems without explicit solution blocks
-        if not solution_match:
+        # Skip problems without a solution of their own
+        problem_text, solution_text = _own_solution(
+            problem_text, content[match.end():], 15000, f"{source_file}: {title or '(untitled)'}")
+        if solution_text is None:
             continue
-
-        solution_text = solution_match.group(1).strip()
 
         # Clean up the text
         problem_clean = clean_latex(problem_text)
-        solution_clean = clean_latex(solution_text)
+        solution_clean = clean_latex(_mark_steps(solution_text))
 
         # Use unified ID generator with title (problembox has explicit titles)
         card_id = generate_card_id(
@@ -1550,8 +1806,8 @@ def extract_problems(content: str, source_file: str, volume: str, chapter: str, 
         cards.append({
             'type': 'problem',
             'id': card_id,
-            'front': f"**{title}**\n\n{truncate_at_sentence(problem_clean, 750)}",
-            'back': truncate_at_sentence(solution_clean, 8000),  # Match problem card limit (high cap; see above)
+            'front': f"**{_title(title)}**\n\n{keep_full(problem_clean, 750, card_id, 'front')}",
+            'back': keep_full(solution_clean, 8000, card_id, 'back'),
             'los_id': None,  # problembox doesn't have LOS ID
             'source': source_file,
             'tags': tags
@@ -1619,8 +1875,9 @@ def extract_vignettes(content: str, source_file: str, volume: str, chapter: str,
             # the candidate solution. Without this guard a solution-less vignette
             # wrongly adopts the NEXT problem's worked answer as its rubric.
             gap = search_window[:solution_match.start()]
-            if not re.search(r'\\begin\{(?:problem|problembox|vignette)\}', gap):
+            if not re.search(r'\\begin\{(?:problem|problembox|vignette|drill|exercise|checkpoint)\}', gap):
                 solution = clean_latex(solution_match.group(1).strip())
+                solution = re.sub(r'^(?:\*\*)?Answer Rubric[.:]?(?:\*\*)?[.:]?\s*', '', solution)   # the heading is ours
 
         # Split at first question marker for better card structure
         scenario_raw, questions_raw = split_at_questions(body)
@@ -1630,16 +1887,15 @@ def extract_vignettes(content: str, source_file: str, volume: str, chapter: str,
             scenario = clean_latex(scenario_raw)
             questions = clean_latex(questions_raw)
 
-            front_text = f"Case Study: {title}\n\n{scenario}"
+            front_text = f"Case Study: {_title(title)}\n\n{scenario}"
             back_text = questions
         else:
             # No clear question split, use full body as back
             body_cleaned = clean_latex(body)
-            front_text = f"Case Study: {title}"
-            # High cap: vignettes pose their questions as a bare enumerate (no
-            # \textbf{Question} marker), so the whole body lands here. A 2000-char
-            # cut dropped the final question; keep the full list intact.
-            back_text = truncate_at_sentence(body_cleaned, 8000)
+            front_text = f"Case Study: {_title(title)}"
+            # Vignettes pose their questions as a bare enumerate (no
+            # \textbf{Question} marker), so the whole body lands here.
+            back_text = body_cleaned
 
         # Append solution as Answer Rubric if found
         if solution:
@@ -1671,7 +1927,7 @@ def extract_vignettes(content: str, source_file: str, volume: str, chapter: str,
             'type': 'vignette',
             'id': card_id,
             'front': front_text,
-            'back': back_text,
+            'back': keep_full(back_text, 8000, card_id, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
             'tags': tags
@@ -1680,15 +1936,56 @@ def extract_vignettes(content: str, source_file: str, volume: str, chapter: str,
     return cards
 
 
-def extract_interview_contexts(content: str, source_file: str, volume: str, chapter: str, seen_ids: set) -> list[dict[str, Any]]:
-    r"""Extract interview strategy contexts with question-based fronts.
+# Titles that open like this already ask the candidate to do something.
+_IMPERATIVE_TITLE_RE = re.compile(
+    r"(?:tell|walk|explain|describe|design|build|compare|contrast|optimi[sz]e|trace|derive|implement|debug|"
+    r"diagnose|defend|justify|choose|pick|read|write|talk|give|show|sketch|improve|fix|make|estimate|prove|"
+    r"critique|evaluate|reduce|handle|scale|migrate|review|define|name|state|compute|propose|outline|convince|"
+    r"pitch|sell|take|set|find|add|turn|apply|predict|map)\s+(?!(?:vs\.?|versus|and|&|patterns?)\s)", re.IGNORECASE)
+_NOUN_OR_VERB = frozenset(
+    "design state read name set map scale review handle pitch show sketch trace turn take talk pick fix build make "
+    "find estimate contrast critique debug".split())
+_VERSUS_TITLE_RE = re.compile(r"[^,:;—]+\s(?:vs\.?|versus)\s[^,:;—]+")
 
-    Extracts actual interview questions from body content for active recall.
-    Falls back to title-based front only if no question pattern found.
+
+def _interview_front(title: str, cleaned: bool = False) -> str:
+    """The front of an interview card: a question made from its bracket title.
+
+    A title that is a question is used as is. Any other title is quoted in a
+    question frame, which stays grammatical for noun phrases, clauses and
+    imperatives alike.
+    """
+    # ``cleaned``: the text has been through clean_latex already (the first sentence of an
+    # untitled body). A second pass would read the "%" of "95%" as the start of a comment.
+    title = re.sub(r"\s+", " ", title if cleaned else clean_latex(title)).strip()
+    if len(title) > 1 and title[0] == title[-1] == '"' and title.count('"') == 2:
+        title = title[1:-1].strip()
+    if title.endswith("?"):
+        return title
+    title = title.rstrip(" .")
+    quoted = f'"{title}"' if '"' not in title else f"“{title}”"
+    # Two or three capitalised words led by a word that is also a noun name a topic
+    # ("Design Patterns", "State Machines"); "Explain Attention" is still a command.
+    topic = bool(re.fullmatch(r"[A-Z][\w'-]*(?: [A-Z][\w'-]*){1,2}", title)
+                 and title.split()[0].lower() in _NOUN_OR_VERB)
+    if (_IMPERATIVE_TITLE_RE.match(title) and not topic) or "?" in title:
+        return f"How would you respond to {quoted} in an interview?"
+    if _VERSUS_TITLE_RE.fullmatch(title):
+        return f"How would you compare the options in {quoted}?"
+    if re.match(r"(?:why|how|what|when|where|which|who|whether)\b", title, re.IGNORECASE):
+        return f"How would you explain {quoted} in an interview?"
+    return f"How would you discuss {quoted} in an interview?"
+
+
+def extract_interview_contexts(content: str, source_file: str, volume: str, chapter: str, seen_ids: set) -> list[dict[str, Any]]:
+    r"""Extract interview strategy contexts; the front is a question from the title.
 
     Supports two-optional-parameter syntax:
     - \begin{interviewcontext}[Title]...\end{interviewcontext}           - backward compatible
     - \begin{interviewcontext}[Title][LOS-ID]...\end{interviewcontext}   - with LOS reference
+
+    Without a title, the first sentence of the body stands in for it and the
+    card is reported as a generic front.
     """
     cards = []
 
@@ -1696,24 +1993,7 @@ def extract_interview_contexts(content: str, source_file: str, volume: str, chap
     # Two optional bracket parameters: Group 1 = title, Group 2 = LOS
     pattern = r'\\begin\{interviewcontext\}(?:\[([^\]]*)\])?(?:\[([^\]]*)\])?(.*?)\\end\{interviewcontext\}'
 
-    # Patterns to extract interview questions from body
-    question_patterns = [
-        r'[Ww]hen asked (?:about |")([^",]+)',  # "When asked about X"
-        r'[Hh]ow would you ([^?]+\?)',  # "How would you X?"
-        r'[Ww]hat (?:is|are) ([^?]+\?)',  # "What is X?"
-        r'[Ee]xplain (?:why |how )?([^.?]+)',  # "Explain why/how X"
-        r'[Ww]alk (?:me |us )?through ([^.?]+)',  # "Walk me through X"
-        r'[Dd]escribe ([^.?]+)',  # "Describe X"
-    ]
-
-    # Patterns to extract topic from body when no bracket title
-    topic_patterns = [
-        r'^(?:This|The) (?:question|topic|concept) (?:covers?|is about|addresses?) ([^.]+)',
-        r'^(?:Focus on|Emphasize|Highlight) ([^.]+)',
-        r'^Key (?:point|concept|idea)s?: ([^.]+)',
-    ]
-
-    for idx, match in enumerate(re.finditer(pattern, content, re.DOTALL)):
+    for match in re.finditer(pattern, content, re.DOTALL):
         bracket_title = match.group(1)
         los_id = match.group(2)  # None if not present
         los_ids = [x.strip() for x in los_id.split(',') if x.strip()] if los_id else []
@@ -1726,69 +2006,11 @@ def extract_interview_contexts(content: str, source_file: str, volume: str, chap
         body = re.sub(r'\\companytags\{[^}]*\}', '', body)
         body_clean = clean_latex(body)
 
-        # Determine title: use bracket title, or extract from body, or generic fallback
-        if bracket_title:
-            # Clean LaTeX quote marks from title
-            title = bracket_title.replace("``", "").replace("''", "").replace('"', '').strip()
-        else:
-            # Try to extract topic from body
-            extracted_topic = None
-            for t_pattern in topic_patterns:
-                t_match = re.search(t_pattern, body_clean)
-                if t_match:
-                    extracted_topic = t_match.group(1).strip()[:60]
-                    break
-
-            # If no topic extracted, use first meaningful words from body
-            if not extracted_topic:
-                # Get first sentence or first N words
-                first_sentence = body_clean.split('.')[0][:80]
-                if len(first_sentence) > 20:
-                    extracted_topic = first_sentence.rsplit(' ', 1)[0] + '...'
-                else:
-                    extracted_topic = f"Strategy {idx + 1}"
-
-            title = extracted_topic
-
-        # Try to extract actual interview question from body
-        front = None
-        for q_pattern in question_patterns:
-            q_match = re.search(q_pattern, body_clean)
-            if q_match:
-                question = q_match.group(1).strip()
-                # Truncate long questions, ensure ends cleanly
-                if len(question) > 100:
-                    question = question[:100].rsplit(' ', 1)[0] + '...'
-                front = f"Interview Q: {question}"
-                break
-
-        # Fallback to title if no question pattern found - generate specific prompt
-        if not front:
-            title_lower = title.lower()
-            # Generate context-aware prompt based on title
-            if 'why' in title_lower and 'matter' in title_lower:
-                front = f"Interview: Why does this matter? What business context should you lead with?"
-            elif 'example' in title_lower:
-                # Extract the concept being exemplified
-                concept = title.replace('Example', '').replace('example', '').strip()
-                front = f"Interview: Tell a STAR story about {concept}. What was the situation and outcome?"
-            elif 'practice' in title_lower and 'question' in title_lower:
-                # Use first meaningful sentence from body as the prompt
-                first_line = body_clean.split('\n')[0].strip()
-                if first_line and len(first_line) > 10:
-                    front = f"Interview: {first_line[:150]}"
-                else:
-                    front = f"Interview: Practice answering this question out loud."
-            elif 'template' in title_lower or 'structure' in title_lower:
-                front = f"Interview: What is the {title}? Walk through each step."
-            elif 'recovery' in title_lower or 'phrase' in title_lower:
-                front = f"Interview: What are key recovery phrases when stuck? When do you use each?"
-            elif 'best practice' in title_lower:
-                front = f"Interview: What are the {title}?"
-            else:
-                # Default: clean title and frame as "Explain..."
-                clean_title = title.replace("``", "").replace("''", "").replace('"', '').strip()
-                front = f"Interview: {clean_title}"
+        has_title = bool(bracket_title and bracket_title.strip())
+        raw_title = bracket_title if has_title else re.split(r'(?<=[.?!])\s', body_clean, maxsplit=1)[0]
+        # The ID slug uses the title without its quote marks.
+        title = raw_title.replace("``", "").replace("''", "").replace('"', '').strip()
+        front = _interview_front(raw_title, cleaned=not has_title)
 
         card_id = generate_card_id(
             volume=volume,
@@ -1799,6 +2021,8 @@ def extract_interview_contexts(content: str, source_file: str, volume: str, chap
             los_id=primary_los_id,
             seen_ids=seen_ids
         )
+        if not has_title:
+            _generic_front_warnings.append(f"Untitled interviewcontext: {card_id}")
 
         # Build tags (scope company tags to THIS context, not the file-global set)
         tags = ['type:interview', 'type:strategy']
@@ -1811,7 +2035,7 @@ def extract_interview_contexts(content: str, source_file: str, volume: str, chap
             'type': 'interview',
             'id': card_id,
             'front': front,
-            'back': truncate_at_sentence(body_clean, 3000),  # keep BOTH the 30s and 2min answers (the 600 cap dropped the 2min answer entirely)
+            'back': keep_full(body_clean, 3000, card_id, 'back'),
             'los_id': primary_los_id,
             'source': source_file,
             'tags': tags,
@@ -1869,8 +2093,8 @@ def extract_formulacards(content: str, source_file: str, volume: str, chapter: s
         cards.append({
             'type': 'formula',
             'id': card_id,
-            'front': f"Formula: {title}",
-            'back': truncate_at_sentence(body, 600),
+            'front': f"Formula: {_title(title)}",
+            'back': keep_full(body, 600, card_id, 'back'),
             'source': source_file,
             'tags': ['type:formula', f'formula:{slugify(title, 30).lower()}']
         })
@@ -2047,7 +2271,7 @@ def _extract_math_env(
                 "type": type_tag,
                 "id": card_id,
                 "front": front_template.format(title=title),
-                "back": truncate_at_sentence(body, back_max),
+                "back": keep_full(body, back_max, card_id, 'back'),
                 "los_id": None,
                 "source": source_file,
                 "tags": tags,
@@ -2156,8 +2380,8 @@ def extract_sixtysec(content: str, source_file: str, volume: str, chapter: str, 
         cards.append({
             'type': 'sixtysec',
             'id': card_id,
-            'front': f"60s Explain: {concept}",
-            'back': truncate_at_sentence(body, 500),
+            'front': f"60s Explain: {_title(concept)}",
+            'back': keep_full(body, 500, card_id, 'back'),
             'source': source_file,
             'tags': ['type:sixtysec', 'type:explanation']
         })
@@ -2230,7 +2454,7 @@ def extract_drills(content: str, source_file: str, volume: str, chapter: str, se
             'type': 'drill',
             'id': card_id,
             'front': prompt,
-            'back': truncate_at_sentence(back_text, 800),
+            'back': keep_full(back_text, 800, card_id, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
             'tags': tags
@@ -2328,20 +2552,16 @@ def extract_keyconcepts(content: str, source_file: str, volume: str, chapter: st
                     tags.append(f'los:{single_los.replace(" ", "_")}')
 
         # Convert title to question for better recall prompting
-        front_question = _title_to_question(title)
+        front_question = _title_to_question(_title(title))
 
-        # Keep keyconcepts close to their full content — the canonical
-        # 3-part form (Core Insight + Why It Matters + When It Breaks)
-        # easily reaches 800-1000 chars for substantive concepts.
-        # Truncate at 1500 (well above the 700 card_standards.md split
-        # threshold). Cards >700 chars still get flagged by audit for
-        # split per policy, but they extract fully so they remain useful
-        # in the meantime.
+        # The canonical 3-part form (Core Insight + Why It Matters + When It
+        # Breaks) easily reaches 800-1000 chars, so the review limit is 1500,
+        # well above the 700-char split threshold in card_standards.md.
         cards.append({
             'type': 'keyconcept',
             'id': card_id,
             'front': front_question,
-            'back': truncate_at_sentence(body, 1500),
+            'back': keep_full(body, 1500, card_id, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
             'tags': tags
@@ -2379,8 +2599,8 @@ def extract_pitfalls(content: str, source_file: str, volume: str, chapter: str, 
         cards.append({
             'type': 'pitfall',
             'id': card_id,
-            'front': f"Pitfall: {title}",
-            'back': truncate_at_sentence(body, 500),
+            'front': f"Pitfall: {_title(title)}",
+            'back': keep_full(body, 500, card_id, 'back'),
             'source': source_file,
             'tags': ['type:pitfall', 'type:mistake']
         })
@@ -2425,8 +2645,8 @@ def extract_decisiontrees(content: str, source_file: str, volume: str, chapter: 
         cards.append({
             'type': 'decisiontree',
             'id': card_id,
-            'front': f"Decision: {title}",
-            'back': truncate_at_sentence(body, 800),
+            'front': f"Decision: {_title(title)}",
+            'back': keep_full(body, 800, card_id, 'back'),
             'source': source_file,
             'los_id': los_id.strip() if los_id else None,
             'tags': tags,
@@ -2464,8 +2684,8 @@ def extract_interviewtips(content: str, source_file: str, volume: str, chapter: 
         cards.append({
             'type': 'interviewtip',
             'id': card_id,
-            'front': f"Interview Tip: {title}",
-            'back': truncate_at_sentence(body, 400),
+            'front': f"Interview Tip: {_title(title)}",
+            'back': keep_full(body, 400, card_id, 'back'),
             'source': source_file,
             'tags': ['type:interviewtip', 'type:strategy']
         })
@@ -2510,8 +2730,8 @@ def extract_actuarialbridges(content: str, source_file: str, volume: str, chapte
         cards.append({
             'type': 'actuarialbridge',
             'id': card_id,
-            'front': f"SOA Bridge: {title}",
-            'back': truncate_at_sentence(body, 800),
+            'front': f"SOA Bridge: {_title(title)}",
+            'back': keep_full(body, 800, card_id, 'back'),
             'interview_leverage': interview_leverage,
             'source': source_file,
             'tags': ['type:actuarialbridge', 'type:soa_mapping', 'actuarial']
@@ -2523,6 +2743,22 @@ def extract_actuarialbridges(content: str, source_file: str, volume: str, chapte
 # =============================================================================
 # VOL_META_TECH_SCREEN SPECIFIC EXTRACTORS
 # =============================================================================
+
+def _part_cloze_braces(text: str) -> str:
+    r"""``{{c1::\pi_\text{ref}}}`` → ``{{c1::\pi_\text{ref} }}``. Anki ends a deletion at the first
+    ``}}``, so a brace that closes a group inside it must not touch the ones that close it."""
+    out, pos = [], 0
+    for m in re.finditer(r'\{\{c\d+::', text):
+        depth, i = 0, m.end()
+        while i < len(text) and not (depth == 0 and text.startswith('}}', i)):
+            depth += {'{': 1, '}': -1}.get(text[i], 0)
+            i += 2 if text[i] == '\\' else 1   # an escaped brace is not a brace; ``\\\\`` is a line break
+        if i < len(text) and m.start() >= pos and '{{c' not in text[m.end():i]:  # a nested deletion keeps its own braces
+            inner = re.sub(r'\}(?=\})', '} ', text[m.end():i])
+            out += [text[pos:m.end()], inner, ' ' if inner.endswith('}') else '']
+            pos = i
+    return ''.join(out) + text[pos:]
+
 
 def extract_clozeterms(content: str, source_file: str, volume: str, chapter: str, seen_ids: set) -> list[dict[str, Any]]:
     r"""Extract cloze deletion cards from LaTeX content.
@@ -2598,7 +2834,7 @@ def extract_clozeterms(content: str, source_file: str, volume: str, chapter: str
         cards.append({
             'type': 'cloze',
             'id': card_id,
-            'front': f"{name}: {definition}",  # Cloze deletions in definition
+            'front': f"{_title(name)}: {_part_cloze_braces(definition)}",  # Cloze deletions in definition
             'back': back_text,  # Optional \clozeback{} explanatory body
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
@@ -2647,8 +2883,8 @@ def extract_termbi(content: str, source_file: str, volume: str, chapter: str, se
         cards.append({
             'type': 'termbi',
             'id': card_id_1,
-            'front': f"Define: {term}",
-            'back': truncate_at_sentence(definition, 400),
+            'front': f"Define: {_title(term)}",
+            'back': keep_full(definition, 400, card_id_1, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
             'tags': tags_base + ['direction:forward']
@@ -2665,18 +2901,19 @@ def extract_termbi(content: str, source_file: str, volume: str, chapter: str, se
             los_id=los_id,
             seen_ids=seen_ids
         )
-        # Create a short hint from definition (first 80 chars)
-        hint = definition[:80] + "..." if len(definition) > 80 else definition
+        # The reverse front is the whole definition: a cut at 80 characters could end
+        # inside a formula, and nothing reported it.
+        hint = definition
         # For reverse back: if term is short (<15 chars), add parenthetical
-        # Extract first phrase (up to period or comma) for context
+        # Extract first phrase (up to period or comma) for context; a long one is left out
         first_phrase = definition.split('.')[0].split(',')[0].strip()
         if len(first_phrase) > 40:
-            first_phrase = first_phrase[:37] + "..."
+            first_phrase = ''
         # Build descriptive back: "Term (context)" if term is short
         if len(term) < 15 and first_phrase and first_phrase.lower() != term.lower():
-            reverse_back = f"{term} ({first_phrase})"
+            reverse_back = f"{_title(term)} ({first_phrase})"
         else:
-            reverse_back = term
+            reverse_back = _title(term)
         cards.append({
             'type': 'termbi',
             'id': card_id_2,
@@ -2749,7 +2986,7 @@ def extract_levelcards(content: str, source_file: str, volume: str, chapter: str
         cards.append({
             'type': 'levelcard',
             'id': card_id,
-            'front': f"IC4 vs IC5: {title}",
+            'front': f"IC4 vs IC5: {_title(title)}",
             'back': body,  # Already formatted as table, don't truncate
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
@@ -2816,7 +3053,7 @@ def extract_comparisoncards(content: str, source_file: str, volume: str, chapter
         cards.append({
             'type': 'comparison',
             'id': card_id,
-            'front': f"Compare: {title}",
+            'front': f"Compare: {_title(title)}",
             'back': body,
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
@@ -2853,7 +3090,7 @@ def extract_comparisoncards(content: str, source_file: str, volume: str, chapter
             cards.append({
                 'type': 'comparison',
                 'id': reverse_id,
-                'front': f"Compare: {col2} vs {col1} ({title})",
+                'front': f"Compare: {_title(col2)} vs {_title(col1)} ({_title(title)})",
                 'back': reverse_body,
                 'los_id': los_id.strip() if los_id else None,
                 'source': source_file,
@@ -2922,7 +3159,7 @@ def extract_comparisoncards3(content: str, source_file: str, volume: str, chapte
         cards.append({
             'type': 'comparison3',
             'id': card_id,
-            'front': f"Compare: {title}",
+            'front': f"Compare: {_title(title)}",
             'back': body,
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
@@ -2960,8 +3197,8 @@ def extract_starstories(content: str, source_file: str, volume: str, chapter: st
         cards.append({
             'type': 'starstory',
             'id': card_id,
-            'front': f"STAR Story: {title}",
-            'back': truncate_at_sentence(body, 800),
+            'front': f"STAR Story: {_title(title)}",
+            'back': keep_full(body, 800, card_id, 'back'),
             'source': source_file,
             'tags': ['type:starstory', 'type:behavioral', 'framework:star']
         })
@@ -2997,8 +3234,8 @@ def extract_paradoxes(content: str, source_file: str, volume: str, chapter: str,
         cards.append({
             'type': 'paradox',
             'id': card_id,
-            'front': f"Paradox: {title}",
-            'back': truncate_at_sentence(body, 600),
+            'front': f"Paradox: {_title(title)}",
+            'back': keep_full(body, 600, card_id, 'back'),
             'source': source_file,
             'tags': ['type:paradox', 'type:tension', 'product:tradeoff']
         })
@@ -3099,6 +3336,9 @@ def _extract_balanced_braces(text: str, open_idx: int) -> tuple[int, int] | None
     start = i
     while i < len(text):
         ch = text[i]
+        if ch == '\\':       # ``\{`` is a character, not a group; in ``\\{`` the group is real
+            i += 2
+            continue
         if ch == '{':
             depth += 1
         elif ch == '}':
@@ -3182,6 +3422,13 @@ def _parse_item_list(body: str) -> tuple[list[str], list[str | None]]:
     return items, los_brackets
 
 
+# The right-aligned LOS tag that ends a checkpoint question: ``\hfill\textit{(TA-1.1, TA-1.2)}``.
+# Any right-aligned italic note that names a LOS is the tag, whatever else it holds:
+# "(LOS TA-1.1)", "(TA-1.1, 1.2)", "(TA-1.1--TA-1.3)". The LOS id is read from the same note.
+_CHECKPOINT_LOS_TAG_RE = re.compile(r'\s*\\hfill\s*\\textit\{\s*(?:\((?:[^{}]*?\s)??[A-Z][A-Z0-9]*-[A-Z]?\d+\.\d[^{}]*\)'
+                                    r'|(?:LOS[\s:]*)?[A-Z][A-Z0-9]*-\d+\.\d[^{}]*)\s*\}')
+
+
 def extract_checkpoints(content: str, source_file: str, volume: str, chapter: str, seen_ids: set) -> list[dict[str, Any]]:
     r"""Extract checkpoint/self-check questions from tcolorbox environments.
 
@@ -3235,8 +3482,8 @@ def extract_checkpoints(content: str, source_file: str, volume: str, chapter: st
         for i, item_text in enumerate(question_items, 1):
             item_text = item_text.strip()
             question_raw, inline_answer = _strip_trailing_checkpointanswer(item_text)
-            question = clean_latex(question_raw.strip())
-            if not question or len(question) < 10:
+            question = clean_latex(_CHECKPOINT_LOS_TAG_RE.sub('', question_raw).strip())
+            if len(re.findall(r'[^\W_]', question)) < 2:  # an empty item; "Why BPE?" is a question
                 continue
 
             # Priority: inline \checkpointanswer > paired enumerate > placeholder
@@ -3263,7 +3510,7 @@ def extract_checkpoints(content: str, source_file: str, volume: str, chapter: st
                     if los_match:
                         los_id = los_match.group(1)
             if not los_id:
-                hfill_match = re.search(r'\\hfill\\textit\{[^}]*?([A-Z0-9]+-[\d.]+)', item_text)
+                hfill_match = re.search(r'\\hfill\s*\\textit\{[^}]*?([A-Z0-9]+-[\d.]+)', item_text)
                 if hfill_match:
                     los_id = hfill_match.group(1)
 
@@ -3364,8 +3611,8 @@ def extract_orderings(content: str, source_file: str, volume: str, chapter: str,
         cards.append({
             'type': 'ordering',
             'id': card_id,
-            'front': truncate_at_sentence(front, 800),
-            'back': truncate_at_sentence(back, 1000),
+            'front': keep_full(front, 800, card_id, 'front'),
+            'back': keep_full(back, 1000, card_id, 'back'),
             'los_id': los_id if los_id else None,
             'source': source_file,
             'tags': tags
@@ -3448,14 +3695,70 @@ def extract_matchings(content: str, source_file: str, volume: str, chapter: str,
         cards.append({
             'type': 'matching',
             'id': card_id,
-            'front': truncate_at_sentence(front, 800),
-            'back': truncate_at_sentence(back, 1000),
+            'front': keep_full(front, 800, card_id, 'front'),
+            'back': keep_full(back, 1000, card_id, 'back'),
             'los_id': los_id if los_id else None,
             'source': source_file,
             'tags': tags
         })
 
     return cards
+
+
+def _term_key(front: str) -> str:
+    """Normal form of a term card's front: "Define: Fine-tuning" and "Define: fine tuning" match.
+
+    Math is compared as written: ``$x-y$`` and ``$x y$`` are different terms.
+    """
+    # A front may be raw LaTeX ("95\% CI") or cleaned text ("95% CI"); a bare % is not a comment here.
+    raw = re.sub(r'(?<!\\)%', r'\\%', re.sub(r'^Define:\s*', '', front))
+    parts = re.split(r'(\$[^$]*\$|\\\(.*?\\\))', clean_latex(raw))
+    prose = lambda text: re.sub(r'[\s\-\u2010-\u2015_]+', ' ', re.sub(r'["\'“”‘’`*]', '', text.lower()))
+    return ' '.join(''.join(part if i % 2 else prose(part) for i, part in enumerate(parts)).split()).strip(' .')
+
+
+def drop_glossary_duplicates(results: list[dict[str, Any]]) -> tuple[int, int]:
+    """Drop glossary term cards whose term also has a module term card.
+
+    Both cards ask "Define: X", so the learner would review the same front twice,
+    often with two wordings of the answer. The module card wins: it carries the
+    LOS context. Two exceptions: a module back shared by several terms is a
+    placeholder ("A core concept ... as described in this chapter."), and an empty
+    one defines nothing; neither displaces a real definition. Returns ``(dropped, dropped with a different back)``.
+    """
+    def is_glossary(card: dict[str, Any]) -> bool:
+        # The glossary is an appendix (``C_glossary.tex``); a numbered chapter about
+        # glossaries (``05_m5_building_a_glossary.tex``) is a module.
+        stem = Path(card['source']).stem.lower()
+        return 'glossary' in stem and not stem[:1].isdigit()
+
+    def defines(card: dict[str, Any]) -> bool:
+        return card['type'] == 'term' or (card['type'] == 'termbi' and card['front'].startswith('Define:'))
+
+    def body(card: dict[str, Any]) -> str:
+        return re.sub(r'\W+', '', card['back']).lower()
+
+    module_backs: dict[str, set[str]] = {}
+    for result in results:
+        for card in result['cards']:
+            if defines(card) and not is_glossary(card) and body(card):  # an empty definition defines nothing
+                module_backs.setdefault(_term_key(card['front']), set()).add(body(card))
+    terms_per_back = Counter(back for backs in module_backs.values() for back in backs)
+    module_backs = {term: real for term, backs in module_backs.items()
+                    if (real := {back for back in backs if terms_per_back[back] == 1})}
+
+    dropped = differing = 0
+    for result in results:
+        kept = []
+        for card in result['cards']:
+            backs = module_backs.get(_term_key(card['front'])) if card['type'] == 'term' and is_glossary(card) else None
+            if backs is None:
+                kept.append(card)
+                continue
+            dropped += 1
+            differing += body(card) not in backs
+        result['cards'] = kept
+    return dropped, differing
 
 
 def deduplicate_cards(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -3490,13 +3793,14 @@ def process_file(filepath: Path, seen_ids: set) -> dict[str, Any]:
     # Strip LaTeX comments before regex extraction so that scaffold-template
     # examples (e.g. ``% \term[DFS-G]{Term Name}{Definition}``) inside
     # ``C_glossary.tex`` placeholders are not extracted as real cards.
-    # Protect escaped ``\%`` first so percentages survive intact.
-    content = content.replace(r'\%', '\x00PERCENT\x00')
-    content = re.sub(r'(?m)^\s*%.*$', '', content)
-    content = content.replace('\x00PERCENT\x00', r'\%')
+    # A listing keeps its lines (``%matplotlib inline``), and an inline comment goes too:
+    # ``% \begin{solution}`` at the end of a line is no solution.
+    content = _strip_comments(content)
 
     # Extract volume and chapter from filepath
     volume, chapter = extract_volume_chapter(filepath)
+    global _id_scope
+    _id_scope = id_scope(filepath, volume)
 
     # Source includes volume prefix for clarity (e.g., "vol1/04_sample_size.tex")
     source = f"{volume}/{filepath.name}"
@@ -3544,6 +3848,7 @@ def process_file(filepath: Path, seen_ids: set) -> dict[str, Any]:
     # Cert-prep environments (ordering, matching)
     cards.extend(extract_orderings(content, source, volume, chapter, seen_ids))
     cards.extend(extract_matchings(content, source, volume, chapter, seen_ids))
+    _id_scope = None
 
     # Get company tags for this file
     company_tags = extract_company_tags(content)
@@ -3575,35 +3880,55 @@ def process_file(filepath: Path, seen_ids: set) -> dict[str, Any]:
     }
 
 
-def _resolve_tikz_setting(cli_choice: str, output_dir: Path) -> bool:
-    """Resolve the --render-tikz CLI choice to True/False.
+def _load_guide_qa(*starts: Path) -> dict[str, Any]:
+    """The guide's ``guide_qa.yaml``: the first one found at or above each of ``starts`` in turn.
 
-    "on"/"off" are explicit. "auto" reads `guide_qa.yaml.cards.render_tikz`
-    from the guide's root directory (two levels up from `cards/`). Absent
-    file or absent key -> False (backward compat for all existing guides).
+    Callers pass the folder of the first input file, then the output folder: the
+    chapters say which guide this is, wherever the cards are written. {} if there is
+    none, or it is broken, or it is not a mapping.
     """
-    if cli_choice == 'on':
-        return True
-    if cli_choice == 'off':
-        return False
-    # auto: look for guide_qa.yaml at <guide>/guide_qa.yaml
-    # output_dir is typically <guide>/notes/notebook/cards, so the guide dir
-    # is three levels up.
-    guide_root = output_dir.resolve()
-    for _ in range(4):
-        candidate = guide_root / 'guide_qa.yaml'
-        if candidate.exists():
+    for start in starts:
+        folder = start.resolve()
+        for candidate in (folder / 'guide_qa.yaml', *(parent / 'guide_qa.yaml' for parent in folder.parents)):
+            if not candidate.is_file():
+                continue
             try:
                 with open(candidate, encoding='utf-8') as f:
                     data = yaml.safe_load(f) or {}
-                return bool((data.get('cards') or {}).get('render_tikz', False))
-            except Exception as exc:  # noqa: BLE001 — fall back to no-render, visibly
-                warn_audit_error("extract_cards.render_tikz", candidate, exc)
-                return False
-        if guide_root.parent == guide_root:
-            break
-        guide_root = guide_root.parent
-    return False
+            except Exception as exc:  # noqa: BLE001 — fall back to defaults, visibly
+                warn_audit_error("extract_cards.guide_qa", candidate, exc)
+                return {}
+            if not isinstance(data, dict):
+                warn_audit_error("extract_cards.guide_qa", candidate, TypeError("guide_qa.yaml is not a mapping"))
+                return {}
+            return data
+    return {}
+
+
+def _qa_section(qa: dict[str, Any], key: str) -> dict[str, Any]:
+    """``qa[key]`` when it is a mapping, else {} (``cards: true`` must not crash the run)."""
+    section = qa.get(key)
+    return section if isinstance(section, dict) else {}
+
+
+def _resolve_tikz_setting(cli_choice: str, *starts: Path) -> bool:
+    """Resolve the --render-tikz CLI choice to True/False.
+
+    "on"/"off" are explicit. "auto" reads `guide_qa.yaml.cards.render_tikz`
+    from the guide's root directory. Absent file or absent key -> False.
+    """
+    if cli_choice != 'auto':
+        return cli_choice == 'on'
+    return bool(_qa_section(_load_guide_qa(*starts), 'cards').get('render_tikz', False))
+
+
+def _los_prefix_mismatch(declared: str, cards: list[dict[str, Any]]) -> str | None:
+    """The LOS prefix most cards use, when it is not the declared one."""
+    used = Counter(m.group(1) for c in cards if (m := re.match(r'([A-Z][A-Z0-9]*)-\d', c.get('los_id') or '')))
+    if not used:
+        return None
+    prefix = used.most_common(1)[0][0]
+    return prefix if prefix.lower() != declared.lower() else None
 
 
 def main():
@@ -3626,10 +3951,8 @@ def main():
         help='Print detailed extraction info'
     )
     parser.add_argument(
-        '--guide-slug',
-        help='Guide identifier for cross-guide ID uniqueness. '
-             'Auto-detected from output path if not provided '
-             '(e.g., manning_rlhf_book/notes/... -> manning_rlhf_book)'
+        '--id-prefix',
+        help='Prefix of the card IDs (default: guide_qa.yaml los.prefix, in lower case)'
     )
     parser.add_argument(
         '--render-tikz',
@@ -3648,7 +3971,8 @@ def main():
     # --- Configure TikZ rendering (opt-in per guide) ------------------------
     # `render_tikz: true` in the guide's guide_qa.yaml enables; everything else
     # uses the placeholder fallback (current fleet-wide behavior).
-    tikz_enabled = _resolve_tikz_setting(args.render_tikz, output_dir)
+    qa_starts = (Path(args.files[0]).parent, output_dir)
+    tikz_enabled = _resolve_tikz_setting(args.render_tikz, *qa_starts)
     if tikz_enabled:
         figures_dir = output_dir / 'figures'
         configure_tikz_rendering(enabled=True, output_dir=figures_dir)
@@ -3657,28 +3981,19 @@ def main():
     else:
         configure_tikz_rendering(enabled=False)
 
-    # Set module-level guide slug for ID generation
-    global _guide_slug_default
-    if args.guide_slug:
-        _guide_slug_default = args.guide_slug
-    else:
-        # Auto-detect from first input file path:
-        # manning_rlhf_book/notes/notebook/chapters/01_*.tex -> manning_rlhf_book
-        first_file = args.files[0]
-        # Resolve globs to get actual path
-        if '*' in first_file:
-            matches = list(Path('.').glob(first_file))
-            first_file = str(matches[0]) if matches else first_file
-        input_parts = Path(first_file).parts
-        if input_parts:
-            candidate = input_parts[0]
-            # Skip if not a real guide directory
-            if candidate not in ('.', '..', 'shared', 'scripts', 'output', '/', 'cards'):
-                _guide_slug_default = candidate
-    if args.verbose and _guide_slug_default:
-        print(f"Guide slug: {_guide_slug_default}")
+    # Card IDs start with the guide's LOS prefix
+    global _id_prefix, _legacy_prefix
+    declared_prefix = args.id_prefix or _qa_section(_load_guide_qa(*qa_starts), 'los').get('prefix')
+    _id_prefix = str(declared_prefix).lower() if declared_prefix else None
+    _legacy_prefix = Path(args.files[0]).parts[0] if len(Path(args.files[0]).parts) > 1 else None
+    if _legacy_prefix in ('.', '..', 'shared', 'scripts', 'output', '/', 'cards'):
+        _legacy_prefix = None
+    _legacy_seen.clear()
+    _legacy_ids.clear()
+    if args.verbose:
+        print(f"Card ID prefix: {_id_prefix}")
 
-    all_cards = []
+    results: list[tuple[Path, dict[str, Any]]] = []  # (output file, extraction result)
     total_terms = 0
     total_redflags = 0
     total_problems = 0
@@ -3700,9 +4015,12 @@ def main():
 
             result = process_file(filepath, seen_ids)
 
+            output_file = output_dir / f"{filepath.stem}_cards.yml"
+            if not result['cards'] and output_file.exists():
+                # The source used to yield cards and no longer does: an old file left in
+                # place would disagree with all_cards.yml.
+                results.append((output_file, result))
             if result['cards']:
-                # Compute output file path for los_id preservation
-                output_file = output_dir / f"{filepath.stem}_cards.yml"
 
                 # Preserve existing los_id values from previous extraction
                 # This prevents los_id assigned via fix_vol*.py from being lost
@@ -3710,8 +4028,9 @@ def main():
                 existing_los_ids = load_existing_los_ids(output_file)
                 los_preserved_count = 0
                 for card in result['cards']:
-                    if not card.get('los_id') and card['id'] in existing_los_ids:
-                        card['los_id'] = existing_los_ids[card['id']]
+                    preserved = existing_los_ids.get(card['id']) or existing_los_ids.get(_legacy_ids.get(card['id']))
+                    if not card.get('los_id') and preserved:
+                        card['los_id'] = preserved
                         los_preserved_count += 1
                         # Also update tags to include the preserved los_id
                         los_tag = f"los:{card['los_id'].replace(' ', '_')}"
@@ -3732,31 +4051,39 @@ def main():
                             if figs:
                                 card['figures'] = figs
 
-                # Now add to combined list (with preserved los_id)
-                all_cards.extend(result['cards'])
+                results.append((output_file, result))
 
-                # Count by type
-                for card in result['cards']:
-                    if card['type'] == 'term':
-                        total_terms += 1
-                    elif card['type'] == 'redflag':
-                        total_redflags += 1
-                    elif card['type'] == 'problem':
-                        total_problems += 1
-                    elif card['type'] == 'vignette':
-                        total_vignettes += 1
-                    elif card['type'] == 'interview':
-                        total_interviews += 1
-                    # Count cards with actuarial notes
-                    if card.get('actuarial_mapping'):
-                        total_actuarial_notes += 1
+    glossary_dropped, glossary_differing = drop_glossary_duplicates([r for _, r in results])
+    interview_fronts = Counter(c['front'] for _, r in results for c in r['cards'] if c['type'] == 'interview')
+    _generic_front_warnings.extend(
+        f"Interview front used by {n} cards: {front}" for front, n in interview_fronts.items() if n > 1)
 
-                # Write per-file YAML
-                with open(output_file, 'w', encoding='utf-8') as f:
-                    yaml.dump(result, f, Dumper=CardDumper, default_flow_style=False, allow_unicode=True, width=1000)
+    all_cards = []
+    for output_file, result in results:
+        all_cards.extend(result['cards'])
 
-                if args.verbose:
-                    print(f"  Extracted: {len(result['cards'])} cards")
+        # Count by type
+        for card in result['cards']:
+            if card['type'] == 'term':
+                total_terms += 1
+            elif card['type'] == 'redflag':
+                total_redflags += 1
+            elif card['type'] == 'problem':
+                total_problems += 1
+            elif card['type'] == 'vignette':
+                total_vignettes += 1
+            elif card['type'] == 'interview':
+                total_interviews += 1
+            # Count cards with actuarial notes
+            if card.get('actuarial_mapping'):
+                total_actuarial_notes += 1
+
+        # Write per-file YAML
+        with open(output_file, 'w', encoding='utf-8') as f:
+            yaml.dump(result, f, Dumper=CardDumper, default_flow_style=False, allow_unicode=True, width=1000)
+
+        if args.verbose:
+            print(f"  {output_file.name}: {len(result['cards'])} cards")
 
     # Deduplicate cards within volume
     original_count = len(all_cards)
@@ -3783,12 +4110,20 @@ def main():
         print(f"  - {card_type}: {count}")
     if dedup_count > 0:
         print(f"  - Duplicates removed: {dedup_count}")
+    if glossary_dropped:
+        print(f"  - Glossary cards dropped (a module defines the term): {glossary_dropped}, "
+              f"{glossary_differing} with a different back")
     if total_actuarial_notes > 0:
         print(f"  📊 Actuarial notes embedded: {total_actuarial_notes}")
     print(f"Output: {combined_file}")
 
     # Report quality warnings
     has_warnings = False
+    if _missing_solution_warnings:
+        has_warnings = True
+        print(f"\n⚠️  Problems with no solution of their own, no card made ({len(_missing_solution_warnings)}):", file=sys.stderr)
+        for where in _missing_solution_warnings:
+            print(f"  - {where}", file=sys.stderr)
     if _id_collision_warnings:
         has_warnings = True
         print(f"\n⚠️  ID Collisions ({len(_id_collision_warnings)}):", file=sys.stderr)
@@ -3796,6 +4131,27 @@ def main():
             print(f"  {warning}", file=sys.stderr)
         if len(_id_collision_warnings) > 10:
             print(f"  ... and {len(_id_collision_warnings) - 10} more", file=sys.stderr)
+
+    used_prefix = _los_prefix_mismatch(_id_prefix, all_cards) if _id_prefix else None
+    if used_prefix:
+        has_warnings = True
+        print(f"\n⚠️  guide_qa.yaml los.prefix is {_id_prefix.upper()} but the chapters use {used_prefix}; "
+              "the card IDs use the former", file=sys.stderr)
+
+    if _difficulty_warnings:
+        has_warnings = True
+        print(f"\n⚠️  Unknown problem difficulty ({len(_difficulty_warnings)}):", file=sys.stderr)
+        for warning in _difficulty_warnings[:10]:
+            print(f"  {warning}", file=sys.stderr)
+
+    written_ids = {card['id'] for card in all_cards}
+    long_fields = [w for w in _long_field_warnings if w[0] in written_ids]  # not the dropped glossary cards
+    if long_fields:
+        has_warnings = True
+        print(f"\n⚠️  Long fields, kept in full ({len(long_fields)}); consider splitting the source:",
+              file=sys.stderr)
+        for card_id, field, length, limit in long_fields:
+            print(f"  {card_id} {field}: {length} chars (limit {limit})", file=sys.stderr)
 
     if _generic_front_warnings:
         has_warnings = True

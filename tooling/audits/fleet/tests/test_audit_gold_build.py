@@ -82,3 +82,40 @@ def test_gb_fails_on_biber_hard_error(tmp_path, monkeypatch):
     g = check_gate_build(_buildable_guide(tmp_path))
     assert not g.passed
     assert "biber ERROR in .blg" in g.detail
+
+
+# ── a cite key with no bib entry (guides-manning ROADMAP T5) ─────────────────
+MISSING_ENTRY = ("[1822] Biber.pm:1234> WARN - I didn't find a database entry for "
+                 "'nakano2021webgpt' (section 0)")
+
+
+def test_gb_fails_on_missing_entry_warn(tmp_path, monkeypatch):
+    _stub_make(monkeypatch, {"main_digital.log": "", "main_digital.blg": f"{MISSING_ENTRY}\n{MISSING_ENTRY}\n"})
+    g = check_gate_build(_buildable_guide(tmp_path))
+    assert not g.passed
+    assert "1 cite key(s) with no bib entry in .blg; e.g. 'nakano2021webgpt'" in g.detail
+
+
+def test_gb_fails_on_a_missing_crossref_entry(tmp_path, monkeypatch):
+    blg = "[1] Biber.pm:1> WARN - I didn't find a database entry for crossref 'conf2026' in entry 'paper' - ignoring\n"
+    _stub_make(monkeypatch, {"main_digital.log": "", "main_digital.blg": blg})
+    g = check_gate_build(_buildable_guide(tmp_path))
+    assert not g.passed and "'conf2026'" in g.detail
+
+
+def test_gb_removes_every_intermediate_of_the_job_before_building(tmp_path, monkeypatch):
+    # A main_digital.ind left by an older source stopped lualatex, so makeindex never ran
+    # again and a guide with clean sources failed GB (practices_python_pro, 2026-11-28).
+    root = _buildable_guide(tmp_path)
+    stale = ("ind", "ilg", "idx", "toc", "lof", "lot", "lol", "out", "fdb_latexmk", "fls", "bbl", "bcf", "aux", "blg", "run.xml")
+    for ext in stale:
+        (root / "guide" / f"main_digital.{ext}").write_text("left by an older build", encoding="utf-8")
+    seen: list[str] = []
+
+    def run(cmd, **_kw):
+        seen.extend(p.name for p in (root / "guide").glob("main_digital.*"))
+        (root / "guide" / "main_digital.log").write_text("", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    monkeypatch.setattr(audit_gold.subprocess, "run", run)
+    assert check_gate_build(root).passed
+    assert seen == []

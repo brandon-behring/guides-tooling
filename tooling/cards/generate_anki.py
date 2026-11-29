@@ -250,6 +250,38 @@ def validate_html_fields(fields: list[str], card_id: str) -> list[str]:
     return warnings
 
 
+_PRE_STYLE = ('background:#f4f4f4;padding:10px;border-radius:4px;overflow-x:auto;white-space:pre-wrap;'
+              'word-wrap:break-word;font-family:monospace;font-size:13px;line-height:1.4')
+# A fence closes with as many backticks as it opened with, on a line of its own; so does a span of inline code.
+_MARKDOWN_CODE_RE = re.compile(
+    r'(?<!`)(?P<fence>`{3,})[\w+#.-]*\n(?P<block>(?:[^\n]*\n)*?)[ \t]*(?P=fence)(?!`)'
+    r'|(?<!`)(?P<tick>`+)(?!`)(?P<span>[^\n]+?)(?<!`)(?P=tick)(?!`)', re.DOTALL)
+# Characters that a later pass, or MathJax, would read as markup.
+_CODE_ENTITIES = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;', '$': '&#36;', '\\': '&#92;'})
+
+
+def _hold_code(text: str) -> tuple[str, list[str]]:
+    r"""Replace markdown code by placeholders; return the text and the HTML to put back.
+
+    Code is literal text. Read as prose it lost ``\S`` and ``C:\temp``, ``--flag`` became
+    a dash, ``''`` a quotation mark, and ``d["$t"], "$5"`` a formula. Nothing is escaped in
+    code, so ``\$`` is the regular expression, not a currency sign.
+    """
+    held: list[str] = []
+
+    def hold(m: re.Match) -> str:
+        span = m.group('span')
+        if span is not None:
+            if '`' in span and span.startswith(' ') and span.endswith(' '):
+                span = span[1:-1]   # the space that parts a backtick from the delimiter
+            held.append(f'<code>{span.translate(_CODE_ENTITIES)}</code>')
+        else:
+            held.append(f'<pre style="{_PRE_STYLE}">{m.group("block").removesuffix(chr(10)).translate(_CODE_ENTITIES)}</pre>')
+        return f'\x02CODE{len(held) - 1}\x02'
+
+    return _MARKDOWN_CODE_RE.sub(hold, text), held
+
+
 def convert_latex_to_anki(text: str) -> str:
     """Convert LaTeX markup to Anki-compatible format (MathJax + HTML).
 
@@ -260,6 +292,8 @@ def convert_latex_to_anki(text: str) -> str:
     """
     if not text:
         return text
+
+    text, held_code = _hold_code(text)
 
     # TODO(#2): Refactor into staged pipeline with explicit contracts.
     # Current structure has implicit order dependencies between steps
@@ -424,7 +458,7 @@ def convert_latex_to_anki(text: str) -> str:
         content = match.group(1)
         # Escape HTML entities
         content = content.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-        return f'<pre style="background:#f4f4f4;padding:10px;border-radius:4px;overflow-x:auto;white-space:pre-wrap;word-wrap:break-word;font-family:monospace;font-size:13px;line-height:1.4">{content}</pre>'
+        return f'<pre style="{_PRE_STYLE}">{content}</pre>'
 
     # verbatim environment
     text = re.sub(
@@ -452,19 +486,10 @@ def convert_latex_to_anki(text: str) -> str:
         flags=re.DOTALL
     )
 
-    # Markdown fenced code blocks (canonical format from extract_cards.py)
-    # Handles: ```python\n...\n``` and bare ```\n...\n```
-    text = re.sub(
-        r'```\w*\n?(.*?)\n?```',
-        convert_code_block,
-        text,
-        flags=re.DOTALL
-    )
-
     def convert_code_block_raw(content: str) -> str:
         """Convert raw code content to HTML pre block (for orphaned opening tags)."""
         content = content.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-        return f'<pre style="background:#f4f4f4;padding:10px;border-radius:4px;overflow-x:auto;white-space:pre-wrap;word-wrap:break-word;font-family:monospace;font-size:13px;line-height:1.4">{content}</pre>'
+        return f'<pre style="{_PRE_STYLE}">{content}</pre>'
 
     # Fallback: orphaned opening tags from truncated solutions
     for orphan_pattern in [
@@ -961,6 +986,12 @@ def convert_latex_to_anki(text: str) -> str:
         flags=re.DOTALL
     )
 
+    # Text symbols that the generic command strip would delete
+    # Not after a backslash: in \\S and \\dots the first two characters are a line break.
+    # \S{} keeps the space after it; "\S " and \S~ do not.
+    text = re.sub(r'(?<!\\)\\(?:ldots|dots|textellipsis)\b(?:\{\})?', '…', text)
+    text = re.sub(r'(?<!\\)\\S(?![A-Za-z])(?:\{\}|[ ~]?)', '§', text)
+
     # Now safe to remove remaining LaTeX commands outside math/code
     text = re.sub(r'\\[a-zA-Z]+\s*', '', text)
 
@@ -1032,6 +1063,9 @@ def convert_latex_to_anki(text: str) -> str:
     # Escaped currency (see normalize_math_delimiters step 7), swapped last so no
     # rewrite above can touch the entity.
     text = text.replace(_CURRENCY_PLACEHOLDER, '&#36;')
+
+    for i, code in enumerate(held_code):
+        text = text.replace(f'\x02CODE{i}\x02', code)
 
     return text
 

@@ -755,7 +755,7 @@ def resolve_source_location(
 
     # Locate the macro by grep'ing for the card's slug or ID fragment
     card_id = card.get("id", "")
-    # Card ID is like "<slug>-vol0-ch03-TERM-FOO_BAR" — pull the last
+    # Card ID is like "trb-m3-3-TERM-FOO_BAR" — pull the last
     # component (the slug after the last dash) to grep for
     id_tail = card_id.rsplit("-", 1)[-1] if "-" in card_id else ""
     front = card.get("front", "")

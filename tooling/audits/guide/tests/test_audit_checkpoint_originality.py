@@ -335,3 +335,33 @@ def test_templated_split_properties(tmp_path):
     by = {t.los_id: t for t in items}
     assert by["V-1.1"].is_verbatim_los and not by["V-1.1"].is_tail
     assert by["V-1.2"].is_tail and not by["V-1.2"].is_verbatim_los
+
+
+# ── the \hfill\textit{(LOS)} form (gt#25) ────────────────────────────────────
+
+def test_hfill_items_are_prompts(tmp_path):
+    body = r"""
+\begin{tcolorbox}[checkpointbox, title={Check}]
+\begin{enumerate}
+  \item Apply collective ops to a problem. Show the first step, the signal that it worked, and one thing that can go wrong. \hfill\textit{(H-1.1)}
+  \item Describe how containers isolate processes using namespaces and cgroups in practice. \hfill\textit{(H-1.2)}
+\end{enumerate}
+\end{tcolorbox}
+"""
+    total, ids, reasons = _flagged(_make_guide(tmp_path, body))
+    assert total == 2 and ids == ["H-1.1"] and reasons["H-1.1"] == "known-tail"
+
+
+def test_hfill_answer_key_items_are_not_prompts(tmp_path):
+    body = r"""
+\begin{tcolorbox}[checkpointbox, title={Check}]
+\begin{enumerate}
+  \item Describe how containers isolate processes using namespaces and cgroups. \hfill\textit{(H-1.2)}
+\end{enumerate}
+\textbf{Answers:}
+\begin{enumerate}
+  \item Namespaces hide, cgroups limit. Show the first step, the signal that it worked, and one thing that can go wrong. \hfill\textit{(H-1.2)}
+\end{enumerate}
+\end{tcolorbox}
+"""
+    assert _flagged(_make_guide(tmp_path, body))[:2] == (1, [])

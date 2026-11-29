@@ -6,6 +6,8 @@ Validates:
 - Overfull \hbox warnings >= 50pt (visually impactful overflows)
 - tcolorbox overflow warnings
 - Undefined citations and references
+- Cite keys with no bib entry, from biber's .blg next to the .log (biber only
+  warns, and the page prints the bare key)
 
 Skips (counted but not gated):
 - Overfull <= 3pt (invisible to human eye, ~0.04in)
@@ -15,12 +17,15 @@ Skips (counted but not gated):
 Usage:
     python check_latex_warnings.py pytorch_notebook_guide.log
     python check_latex_warnings.py build.log --json --threshold-red 3
+    python check_latex_warnings.py main_digital.log main.log   # the first that exists
 """
 
 import argparse
+import html
 import json
 import re
 import sys
+from pathlib import Path
 from typing import NamedTuple
 
 
@@ -39,6 +44,9 @@ OVERFULL_VBOX_RE = re.compile(r"Overfull \\vbox.*?(\d+\.?\d*)pt too high")
 TCOLORBOX_RE = re.compile(r"upper box part has become overfull")
 UNDEF_CITATION_RE = re.compile(r"Citation.*undefined", re.IGNORECASE)
 UNDEF_REF_RE = re.compile(r"Reference.*undefined", re.IGNORECASE)
+# Biber names a dependency before the key: "... entry for crossref 'conf2026' in entry 'paper'".
+BIBER_MISSING_RE = re.compile(r"> WARN - I didn't find a database entry for (?:(?P<dep>[a-z]+) )?'(?P<key>[^']*)'")
+BCF_CITEKEY_RE = re.compile(r"<bcf:citekey[^>]*>([^<]+)</bcf:citekey>")
 MARGINPAR_RE = re.compile(r"Marginpar.*moved")
 UNDERFULL_RE = re.compile(r"Underfull \\hbox")
 AUTHORED_SOURCE_RE = re.compile(
@@ -71,6 +79,7 @@ def parse_log(logfile: str) -> dict[str, list[WarningResult]]:
         "tcolorbox": [],
         "undef_citations": [],
         "undef_references": [],
+        "missing_bib_entries": [],
         "marginpar": [],
         "underfull": [],
     }
@@ -173,7 +182,33 @@ def parse_log(logfile: str) -> dict[str, list[WarningResult]]:
                 WarningResult(logfile, line_num, current_source, "underfull", line.strip())
             )
 
+    results["missing_bib_entries"] = parse_blg(logfile)
     return results
+
+
+def parse_blg(logfile: str) -> list[WarningResult]:
+    """Biber's missing-entry warnings from the .blg beside ``logfile`` (none if there is no .blg).
+
+    A single-pass build (``make pilot``) does not run biber, so the .blg can be older than
+    the sources. A warning for a key the document no longer cites, one that is absent from
+    the .bcf this build wrote, is left out. An unreadable .blg is reported, not raised.
+    """
+    blg = Path(logfile).with_suffix(".blg")
+    try:
+        lines = blg.read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        return [WarningResult(str(blg), 0, str(blg), "missing_bib_entries", f"cannot read {blg}: {exc}")]
+    bcf = blg.with_suffix(".bcf")
+    cited = ({html.unescape(key) for key in BCF_CITEKEY_RE.findall(bcf.read_text(encoding="utf-8", errors="replace"))}
+             if bcf.is_file() else None)
+    found = []
+    for n, line in enumerate(lines, 1):
+        m = BIBER_MISSING_RE.search(line)
+        if m and (cited is None or m.group("dep") or m.group("key") in cited):
+            found.append(WarningResult(str(blg), n, str(blg), "missing_bib_entries", line.strip()))
+    return found
 
 
 def check_gates(results: dict[str, list[WarningResult]], threshold_red: int) -> bool:
@@ -183,6 +218,8 @@ def check_gates(results: dict[str, list[WarningResult]], threshold_red: int) -> 
     if len(results["undef_citations"]) > 0:
         return False
     if len(results["undef_references"]) > 0:
+        return False
+    if len(results["missing_bib_entries"]) > 0:
         return False
     return True
 
@@ -196,6 +233,7 @@ def print_summary(results: dict[str, list[WarningResult]], threshold_red: int) -
     ntcb = len(results["tcolorbox"])
     ncit = len(results["undef_citations"])
     nref = len(results["undef_references"])
+    nbib = len(results["missing_bib_entries"])
     nle3 = len(results["overfull_le3pt"])
     nmar = len(results["marginpar"])
     nund = len(results["underfull"])
@@ -210,6 +248,7 @@ def print_summary(results: dict[str, list[WarningResult]], threshold_red: int) -
     print(f"  tcolorbox overflow:   {ntcb:>3}  (info)")
     print(f"  Undefined citations:  {ncit:>3}  (threshold: 0)   {ok if ncit == 0 else fail}")
     print(f"  Undefined references: {nref:>3}  (threshold: 0)   {ok if nref == 0 else fail}")
+    print(f"  Missing bib entries:  {nbib:>3}  (threshold: 0)   {ok if nbib == 0 else fail}")
     print(f"  [skipped: {nle3} <=3pt, {nmar} marginpar, {nund} underfull]")
     print()
 
@@ -221,7 +260,7 @@ def print_summary(results: dict[str, list[WarningResult]], threshold_red: int) -
 
 def print_verbose(results: dict[str, list[WarningResult]]) -> None:
     """Print individual warning locations for gated categories."""
-    for cat in ("overfull_50pt", "undef_citations", "undef_references"):
+    for cat in ("overfull_50pt", "undef_citations", "undef_references", "missing_bib_entries"):
         warnings = results[cat]
         if warnings:
             print(f"\n  {cat} ({len(warnings)}):")
@@ -279,6 +318,7 @@ def print_json(results: dict[str, list[WarningResult]]) -> None:
         "tcolorbox": len(results["tcolorbox"]),
         "undef_citations": len(results["undef_citations"]),
         "undef_references": len(results["undef_references"]),
+        "missing_bib_entries": len(results["missing_bib_entries"]),
         "skipped_le3pt": len(results["overfull_le3pt"]),
         "skipped_marginpar": len(results["marginpar"]),
         "skipped_underfull": len(results["underfull"]),
@@ -296,6 +336,7 @@ def print_json_by_source(results: dict[str, list[WarningResult]]) -> None:
             "tcolorbox": len(results["tcolorbox"]),
             "undef_citations": len(results["undef_citations"]),
             "undef_references": len(results["undef_references"]),
+            "missing_bib_entries": len(results["missing_bib_entries"]),
             "skipped_le3pt": len(results["overfull_le3pt"]),
             "skipped_marginpar": len(results["marginpar"]),
             "skipped_underfull": len(results["underfull"]),
@@ -309,7 +350,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Check LaTeX log for presentation-quality warnings"
     )
-    parser.add_argument("logfile", help="Path to LaTeX .log file")
+    parser.add_argument("logfile", nargs="+",
+                        help="Path to LaTeX .log file; of several, the newest non-empty one is read (the first, on a tie)")
     parser.add_argument(
         "--threshold-red", type=int, default=5,
         help="Fail if overfull >=50pt count exceeds N (default: 5)"
@@ -320,7 +362,15 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    results = parse_log(args.logfile)
+    # The newest log describes the sources as they are: after `make pilot`, an older
+    # main_digital.log would otherwise report an earlier state of the guide.
+    # An empty log is an aborted build, not a clean one, so it is never the one read.
+    logs = [f for f in args.logfile if Path(f).is_file() and Path(f).stat().st_size]
+    logfile = max(logs, key=lambda f: Path(f).stat().st_mtime, default=None)
+    if logfile is None:
+        print(f"Error: no log file found: {', '.join(args.logfile)}", file=sys.stderr)
+        return 1
+    results = parse_log(logfile)
 
     if args.json:
         if args.by_file:
