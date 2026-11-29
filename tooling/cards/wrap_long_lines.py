@@ -74,7 +74,7 @@ def wrap_long_text(text: str, threshold: int = THRESHOLD) -> str:
     out: list[str] = []
     fence = ""  # a code block's lines are left as they are
     for line in text.split("\n"):
-        mark = re.match(r"\s*(`{3,})", line)
+        mark = re.match(r"\s*(`{3,})[^`]*$", line)
         if mark and (not fence or line.strip() == fence):
             fence = "" if fence else mark.group(1)
         if fence or mark or len(line.strip()) <= threshold:

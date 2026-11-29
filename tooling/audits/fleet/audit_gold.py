@@ -615,7 +615,8 @@ def _own_numbers_slotted(words: list[str], los: str, module: str) -> list[str]:
     number = str(int(module[1:])) if re.fullmatch(r"m\d+", module) else None
     out = []
     for i, word in enumerate(words):
-        own = word == los.lower() or (word == number and i and words[i - 1] in _NUMBERED_UNIT_WORDS)
+        own = word == los.lower() or (
+            word.isdecimal() and str(int(word)) == number and i and words[i - 1] in _NUMBERED_UNIT_WORDS)
         out.append(_TITLE_SLOT if own else word)
     return out
 

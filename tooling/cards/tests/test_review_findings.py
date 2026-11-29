@@ -529,3 +529,48 @@ def test_formulas_that_touch_are_not_a_display():
     assert clean_latex(r'($\sim$$50$\,MB on H100, $\sim$$200$ cycles)') == r'($\sim 50$ MB on H100, $\sim 200$ cycles)'
     assert clean_latex('Then $$x = 1$$ and $y$.') == 'Then $$x = 1$$ and $y$.'
     assert clean_latex(r'It costs \$5 and $x$ more.') == r'It costs \$5 and $x$ more.'
+
+
+class TestLastDelta:
+    """Edge cases from the last second look; none occurs in the fleet on 2026-11-29."""
+
+    @pytest.mark.parametrize("before", [r"\lstinline|%|", r"\url|a%20b|", r"\href[page=2]{a%20b}{L}", r"\path+50%+"])
+    def test_a_percent_in_an_inline_literal_is_not_a_comment(self, before):
+        from tooling.cards.extract_cards import _strip_comments
+        assert r"\term{x}{y}" in _strip_comments(before + r"\term{x}{y}")
+
+    def test_a_formula_inside_a_display_is_not_a_touching_pair(self):
+        assert "$$" in clean_latex(r"$$\text{$x$}$$ $y$")
+
+    def test_touching_formulas_are_still_joined(self):
+        assert clean_latex(r"about $\sim$$50$ percent").count("$") == 2
+
+    @pytest.mark.parametrize("text, out", [
+        (r"{{c1::{{c2::x}}}}", r"{{c1::{{c2::x}}}}"),
+        (r"{{c1::\}}}", r"{{c1::\} }}"),
+        (r"{{c1::\pi_\text{ref}}}", r"{{c1::\pi_\text{ref} }}"),
+    ])
+    def test_cloze_braces(self, text, out):
+        from tooling.cards.extract_cards import _part_cloze_braces
+        assert _part_cloze_braces(text) == out
+
+    def test_a_cleaned_term_name_is_not_cleaned_again(self):
+        from tooling.cards.extract_cards import extract_terms
+        front = extract_terms(r"\term{95\% \(x_{i}\)}{Interval.}", "c.tex", "m1", "1", set())[0]["front"]
+        assert front == r"Define: 95% \(x_{i}\)"
+
+    def test_a_model_name_is_not_a_los_tag(self):
+        from tooling.cards.extract_cards import _CHECKPOINT_LOS_TAG_RE
+        assert not _CHECKPOINT_LOS_TAG_RE.search(r"\hfill\textit{(GPT-4)}")
+        assert _CHECKPOINT_LOS_TAG_RE.search(r"\hfill\textit{(DLP2-4.1, 4.2)}")
+        assert _CHECKPOINT_LOS_TAG_RE.search(r"\hfill\textit{(EAS-G1.2)}")
+
+    def test_a_run_of_backticks_inside_a_block_does_not_close_it(self):
+        from tooling.cards.generate_anki import convert_latex_to_anki
+        html = convert_latex_to_anki("```\na````b\nc\n```\nAfter")
+        assert "a````b" in html and html.index("c") < html.index("</pre>") < html.index("After")
+
+    def test_an_inline_span_is_not_the_start_of_a_block(self):
+        from tooling.cards.wrap_long_lines import wrap_long_text
+        out = wrap_long_text("```a``b```\n" + "A sentence that goes on. " * 20)
+        assert max(len(line) for line in out.split("\n")) <= 200

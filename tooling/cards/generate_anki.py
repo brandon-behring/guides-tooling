@@ -254,7 +254,7 @@ _PRE_STYLE = ('background:#f4f4f4;padding:10px;border-radius:4px;overflow-x:auto
               'word-wrap:break-word;font-family:monospace;font-size:13px;line-height:1.4')
 # A fence closes with as many backticks as it opened with, on a line of its own; so does a span of inline code.
 _MARKDOWN_CODE_RE = re.compile(
-    r'(?<!`)(?P<fence>`{3,})[\w+#.-]*\n(?P<block>.*?)\n?[ \t]*(?P=fence)(?!`)'
+    r'(?<!`)(?P<fence>`{3,})[\w+#.-]*\n(?P<block>(?:[^\n]*\n)*?)[ \t]*(?P=fence)(?!`)'
     r'|(?<!`)(?P<tick>`+)(?!`)(?P<span>[^\n]+?)(?<!`)(?P=tick)(?!`)', re.DOTALL)
 # Characters that a later pass, or MathJax, would read as markup.
 _CODE_ENTITIES = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;', '$': '&#36;', '\\': '&#92;'})
@@ -276,7 +276,7 @@ def _hold_code(text: str) -> tuple[str, list[str]]:
                 span = span[1:-1]   # the space that parts a backtick from the delimiter
             held.append(f'<code>{span.translate(_CODE_ENTITIES)}</code>')
         else:
-            held.append(f'<pre style="{_PRE_STYLE}">{m.group("block").translate(_CODE_ENTITIES)}</pre>')
+            held.append(f'<pre style="{_PRE_STYLE}">{m.group("block").removesuffix(chr(10)).translate(_CODE_ENTITIES)}</pre>')
         return f'\x02CODE{len(held) - 1}\x02'
 
     return _MARKDOWN_CODE_RE.sub(hold, text), held

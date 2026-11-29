@@ -803,8 +803,9 @@ def _listing_fence(m: re.Match) -> str:
 # (``\%`` is not a comment; in ``\\%`` the backslashes are a line break and the comment is
 # real), a comment. Whichever starts first wins, so a commented-out listing is a comment.
 _LITERAL_RE = re.compile(
-    _LISTING_RE.pattern + r'|\\verb\*?(?P<delim>[^A-Za-z0-9\s*])(?P<content>[^\n]+?)(?P=delim)'
-    r'|\\(?:url|nolinkurl|path|href)\*?\{[^{}\n]*\}|\\.|(?P<comment>%[^\n]*)')
+    _LISTING_RE.pattern + r'|\\(?:verb\*?|lstinline(?:\[[^\]]*\])?)(?P<delim>[^A-Za-z0-9\s*{])(?P<content>[^\n]+?)(?P=delim)'
+    r'|\\(?:url|nolinkurl|path)\*?(?P<mark>[^A-Za-z0-9\s*{])[^\n]*?(?P=mark)'
+    r'|\\(?:url|nolinkurl|path|href)\*?(?:\[[^\]]*\])?\{[^{}\n]*\}|\\.|(?P<comment>%[^\n]*)')
 
 
 def _strip_comments(text: str) -> str:
@@ -1104,7 +1105,7 @@ def clean_latex(text: str) -> str:
 
     # ``$\sim$$50$`` is two formulas that touch, not a display: read as one, or the ``$$`` pairs
     # with the next such pair and the words between them become a formula.
-    touching = re.compile(r'(?<![\$\\])\$([^$\n]+)\$\$([^$\n]+)\$(?!\$)')
+    touching = re.compile(r'(?<![\$\\])\$([^$\n]+)\$\$(?=\S)([^$\n]+)\$(?!\$)')
     while (joined := touching.sub(r'$\1 \2$', text)) != text:
         text = joined
     text = re.sub(r'\\\[.+?\\\]', _preserve_math, text, flags=re.DOTALL)
@@ -1565,8 +1566,9 @@ def extract_terms(content: str, source_file: str, volume: str, chapter: str, see
         opening = re.compile(r'\s*\{').match(content, name_span[1] + 1)
         if not name or opening is None:
             continue
+        shown = _title(name)
         if '{' in name:  # formatting around or inside the name; math is kept as written
-            name = clean_latex(name)
+            shown = name = clean_latex(name)
         if not name:
             continue
         def_open = opening.end() - 1  # index of the '{' opening the definition body
@@ -1599,7 +1601,7 @@ def extract_terms(content: str, source_file: str, volume: str, chapter: str, see
         cards.append({
             'type': 'term',
             'id': card_id,
-            'front': f"Define: {_title(name)}",
+            'front': f"Define: {shown}",
             'back': keep_full(definition, 400, card_id, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
@@ -2748,10 +2750,10 @@ def _part_cloze_braces(text: str) -> str:
     out, pos = [], 0
     for m in re.finditer(r'\{\{c\d+::', text):
         depth, i = 0, m.end()
-        while i < len(text) and not (depth == 0 and text.startswith('}}', i)):
+        while i < len(text) and not (depth == 0 and text[i - 1] != '\\' and text.startswith('}}', i)):
             depth += {'{': 1, '}': -1}.get(text[i], 0) if text[i - 1] != '\\' else 0
             i += 1
-        if i < len(text) and m.start() >= pos:
+        if i < len(text) and m.start() >= pos and '{{c' not in text[m.end():i]:  # a nested deletion keeps its own braces
             inner = re.sub(r'\}(?=\})', '} ', text[m.end():i])
             out += [text[pos:m.end()], inner, ' ' if inner.endswith('}') else '']
             pos = i
@@ -3423,7 +3425,7 @@ def _parse_item_list(body: str) -> tuple[list[str], list[str | None]]:
 # The right-aligned LOS tag that ends a checkpoint question: ``\hfill\textit{(TA-1.1, TA-1.2)}``.
 # Any right-aligned italic note that names a LOS is the tag, whatever else it holds:
 # "(LOS TA-1.1)", "(TA-1.1, 1.2)", "(TA-1.1--TA-1.3)". The LOS id is read from the same note.
-_CHECKPOINT_LOS_TAG_RE = re.compile(r'\s*\\hfill\s*\\textit\{\s*(?:\((?:[^{}]*?\s)??[A-Z][A-Z0-9]*-\d[\d.]*[^{}]*\)'
+_CHECKPOINT_LOS_TAG_RE = re.compile(r'\s*\\hfill\s*\\textit\{\s*(?:\((?:[^{}]*?\s)??[A-Z][A-Z0-9]*-[A-Z]?\d+\.\d[^{}]*\)'
                                     r'|(?:LOS[\s:]*)?[A-Z][A-Z0-9]*-\d+\.\d[^{}]*)\s*\}')
 
 
