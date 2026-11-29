@@ -39,7 +39,7 @@ from tooling._fail_loud import warn_audit_error
 # prose (a "(1) X (2) Y" sentence contrast), so the audit threshold matches: 3+.
 # A marker that ends its table cell ("Leaked secrets (1) &", "Art.~73(2) \\", "128 (8) &") labels
 # nothing: it is a value or a citation, so it is not counted.
-_CELL_END = r"(?!\s*(?:&|\\\\))"
+_CELL_END = r"(?!\s*(?:&|\\\\|\\tabularnewline))"
 NUM = re.compile(r"\([1-9]\)[~ ]" + _CELL_END)
 LET = re.compile(r"\([a-e]\)[~ ]" + _CELL_END)
 # Inline section-header labels: \textbf{Case for:} \textbf{Critique:} — two in
@@ -132,10 +132,11 @@ def _strip_margin_macros(text: str) -> str:
 
 
 def scan_text(text: str) -> int:
+    text = re.sub(r"(?<!\\)((?:\\\\)*)%.*", r"\1", text)  # a comment is not prose, nor does it open a figure
     text = EXCLUDE_TCB.sub(" ", EXCLUDE_ENV.sub(" ", text))
     text = EXCLUDE_MATH.sub(" ", EXCLUDE_FIGURE.sub(" ", text))
     text = _strip_margin_macros(text)
-    text = INLINE_MATH.sub(" ", text)
+    text = INLINE_MATH.sub(" x ", text)  # an item that is only a formula is still an item
     flagged = 0
     for para in re.split(r"\n\s*\n", text):
         if "\\item" in para:
