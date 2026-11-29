@@ -311,6 +311,17 @@ Some blocks are preserved as-is (never reformatted):
 
 The card-presentation fix automation skips cards containing these.
 
+## Code and solutions on cards
+
+- **Code is carried as written.** A listing (`minted`, `pycode`, `bashcode`, `sqlcode`,
+  `jsoncode`, `lstlisting`, `verbatim`) becomes a fenced block, `\verb|..|` becomes inline
+  code; no pass reads inside them. `\texttt{..}` is still LaTeX: it becomes inline code when
+  it holds characters the deck would read as markup (`<`, `|`, a backslash, `--`, `''`).
+- **A problem's answer is its own.** The `solution` block is inside the problem or is the
+  next block after it, with no other problem or vignette in between. A problem without one
+  makes no card and is listed on stderr ("no solution of their own"): bold
+  `Key Insight` / `Answer` paragraphs after the problem are not a solution block.
+
 ## Scaffolding levels
 
 Assigned automatically by `tooling.cards.extract_cards` based on card type:

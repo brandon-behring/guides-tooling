@@ -250,6 +250,32 @@ def validate_html_fields(fields: list[str], card_id: str) -> list[str]:
     return warnings
 
 
+_PRE_STYLE = ('background:#f4f4f4;padding:10px;border-radius:4px;overflow-x:auto;white-space:pre-wrap;'
+              'word-wrap:break-word;font-family:monospace;font-size:13px;line-height:1.4')
+_MARKDOWN_CODE_RE = re.compile(r'```[\w+-]*\n?(.*?)\n?```|(?<!`)`(?!`)([^`\n]+)`(?!`)', re.DOTALL)
+# Characters that a later pass, or MathJax, would read as markup.
+_CODE_ENTITIES = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;', '$': '&#36;', '\\': '&#92;'})
+
+
+def _hold_code(text: str) -> tuple[str, list[str]]:
+    r"""Replace markdown code by placeholders; return the text and the HTML to put back.
+
+    Code is literal text. Read as prose it lost ``\S`` and ``C:\temp``, ``--flag`` became
+    a dash, ``''`` a quotation mark, and ``d["$t"], "$5"`` a formula. Inline code may hold
+    an escaped currency sign (``\$``), which is how the card YAML writes one.
+    """
+    held: list[str] = []
+
+    def hold(m: re.Match) -> str:
+        if m.group(2) is not None:
+            held.append(f"<code>{m.group(2).replace(chr(92) + '$', '$').translate(_CODE_ENTITIES)}</code>")
+        else:
+            held.append(f'<pre style="{_PRE_STYLE}">{m.group(1).translate(_CODE_ENTITIES)}</pre>')
+        return f'\x02CODE{len(held) - 1}\x02'
+
+    return _MARKDOWN_CODE_RE.sub(hold, text), held
+
+
 def convert_latex_to_anki(text: str) -> str:
     """Convert LaTeX markup to Anki-compatible format (MathJax + HTML).
 
@@ -260,6 +286,8 @@ def convert_latex_to_anki(text: str) -> str:
     """
     if not text:
         return text
+
+    text, held_code = _hold_code(text)
 
     # TODO(#2): Refactor into staged pipeline with explicit contracts.
     # Current structure has implicit order dependencies between steps
@@ -424,7 +452,7 @@ def convert_latex_to_anki(text: str) -> str:
         content = match.group(1)
         # Escape HTML entities
         content = content.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-        return f'<pre style="background:#f4f4f4;padding:10px;border-radius:4px;overflow-x:auto;white-space:pre-wrap;word-wrap:break-word;font-family:monospace;font-size:13px;line-height:1.4">{content}</pre>'
+        return f'<pre style="{_PRE_STYLE}">{content}</pre>'
 
     # verbatim environment
     text = re.sub(
@@ -452,19 +480,10 @@ def convert_latex_to_anki(text: str) -> str:
         flags=re.DOTALL
     )
 
-    # Markdown fenced code blocks (canonical format from extract_cards.py)
-    # Handles: ```python\n...\n``` and bare ```\n...\n```
-    text = re.sub(
-        r'```\w*\n?(.*?)\n?```',
-        convert_code_block,
-        text,
-        flags=re.DOTALL
-    )
-
     def convert_code_block_raw(content: str) -> str:
         """Convert raw code content to HTML pre block (for orphaned opening tags)."""
         content = content.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-        return f'<pre style="background:#f4f4f4;padding:10px;border-radius:4px;overflow-x:auto;white-space:pre-wrap;word-wrap:break-word;font-family:monospace;font-size:13px;line-height:1.4">{content}</pre>'
+        return f'<pre style="{_PRE_STYLE}">{content}</pre>'
 
     # Fallback: orphaned opening tags from truncated solutions
     for orphan_pattern in [
@@ -1038,6 +1057,9 @@ def convert_latex_to_anki(text: str) -> str:
     # Escaped currency (see normalize_math_delimiters step 7), swapped last so no
     # rewrite above can touch the entity.
     text = text.replace(_CURRENCY_PLACEHOLDER, '&#36;')
+
+    for i, code in enumerate(held_code):
+        text = text.replace(f'\x02CODE{i}\x02', code)
 
     return text
 
