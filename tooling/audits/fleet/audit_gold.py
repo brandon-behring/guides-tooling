@@ -612,7 +612,7 @@ def _own_numbers_slotted(words: list[str], los: str, module: str) -> list[str]:
     """``words`` with the item's own LOS code, and its module's number after "module",
     "chapter" and the like, replaced by a slot: "Summarize Module 3 in one sentence."
     stamped into every module is one sentence. Other numbers are content and stay."""
-    number = module[1:] if re.fullmatch(r"m\d+", module) else None
+    number = str(int(module[1:])) if re.fullmatch(r"m\d+", module) else None
     out = []
     for i, word in enumerate(words):
         own = word == los.lower() or (word == number and i and words[i - 1] in _NUMBERED_UNIT_WORDS)
@@ -642,13 +642,15 @@ def checkpoint_stubs(chapters_dir: Path) -> CheckpointStubs:
         if content is None:
             unreadable.append(tex.name)
             continue
-        titles = _module_titles(content, tex.stem)
+        module_titles = _module_titles(content, tex.stem)
         module = (_MODULE_KEY_RE.search(tex.stem) or [None, tex.stem])[1]
         answers = answer_key_offsets(content)
         for item in iter_checkpoint_items(content):
             if item.start in answers:
                 continue
             words = _own_numbers_slotted(checkpoint_words(item.body), item.los, module)
+            # A title that holds its own number ("Attention, Part 2") is slotted like the item it stands in.
+            titles = [_own_numbers_slotted(t, item.los, module) for t in module_titles]
             items.append((tex.name, module, item.los, " ".join(item.body.split()),
                           [tuple(words), *sorted(_title_frames(words, titles))]))
             short_keys.append(len(words) < STUB_MAX_WORDS)
@@ -1190,7 +1192,7 @@ def check_gate_build(guide_dir: Path) -> GateResult:
     # The index and latexmk's own state go too: a main_digital.ind left by an older
     # source stopped lualatex on its first pass, so makeindex never ran again and a
     # guide with clean sources failed GB (practices_python_pro, 2026-11-28).
-    for ext in ("bbl", "bcf", "aux", "blg", "run.xml", "ind", "ilg", "idx", "toc", "out", "fdb_latexmk", "fls"):
+    for ext in ("bbl", "bcf", "aux", "blg", "run.xml", "ind", "ilg", "idx", "toc", "lof", "lot", "lol", "out", "fdb_latexmk", "fls"):
         (guide_sub / f"main_digital.{ext}").unlink(missing_ok=True)
     proc = subprocess.run(
         ["make", "-C", str(guide_sub), "digital"],

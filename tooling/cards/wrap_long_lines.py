@@ -44,6 +44,11 @@ _TIERS = (
 )
 
 
+def _in_code_span(s: str, at: int) -> bool:
+    """Whether index ``at`` is inside `` `inline code` ``: a break there is read as two lines of code."""
+    return any(m.start() < at < m.end() for m in re.finditer(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", s))
+
+
 def _best_break(s: str, threshold: int) -> int | None:
     """Index of the latest safe break (a space to replace with ``\\n``) <= threshold.
 
@@ -57,6 +62,7 @@ def _best_break(s: str, threshold: int) -> int | None:
             for m in pat.finditer(s)
             if MIN_FRAG <= m.start() <= threshold
             and _has_unclosed_math(s[: m.start()]) is None
+            and not _in_code_span(s, m.start())
         ]
         if cands:
             return max(cands)
@@ -66,8 +72,12 @@ def _best_break(s: str, threshold: int) -> int | None:
 def wrap_long_text(text: str, threshold: int = THRESHOLD) -> str:
     """Insert newlines so no line exceeds ``threshold`` chars, where safely possible."""
     out: list[str] = []
+    fence = ""  # a code block's lines are left as they are
     for line in text.split("\n"):
-        if len(line.strip()) <= threshold:
+        mark = re.match(r"\s*(`{3,})", line)
+        if mark and (not fence or line.strip() == fence):
+            fence = "" if fence else mark.group(1)
+        if fence or mark or len(line.strip()) <= threshold:
             out.append(line)
             continue
         s = line

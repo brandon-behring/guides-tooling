@@ -2,7 +2,10 @@ r"""Faults that the three reviews of the T5 branch reproduced (Codex, agy, a Cla
 
 One test per fault. Each input is the reviewer's, or the fleet sentence that showed the fault.
 """
+import html
+import re
 import sys
+import time
 
 import pytest
 import yaml
@@ -347,3 +350,182 @@ def test_a_solution_inside_the_problem_is_the_answer_not_the_question():
     cards = ec.extract_problems(tex, "01.tex", "vol0", "ch01", set())
     assert [(c["front"], c["back"]) for c in cards] == [("Who yields?", "The second."), ("Which one?", "Other.")]
     assert ec._missing_solution_warnings == []
+
+
+# ── second looks at the last round (2026-11-29) ─────────────────────────────
+
+def test_a_long_reference_list_that_is_not_a_parenthesis_returns_at_once():
+    text = '(see ' + '\n    and '.join(rf'Listing~\ref{{lst:m{i}}}' for i in range(1, 15)) + ' for code)'
+    start = time.perf_counter()
+    out = clean_latex(text)
+    assert time.perf_counter() - start < 0.5
+    assert 'the Module 14 listing for code' in out
+
+
+def test_references_in_parentheses():
+    for source, want in {
+        r'The algorithm (\cref{ch:M1}) is linear.': 'The algorithm is linear.',
+        r'By Eq.~(\ref{eq:m2-loss}), it falls.': 'By the Module 2 equation, it falls.',
+        r'Substituting~(\ref{eq:m3-a}) into~(\ref{eq:m4-b}) gives zero.':
+            'Substituting the Module 3 equation into the Module 4 equation gives zero.',
+        r'See Eqs.~(\ref{eq:m1-a})--(\ref{eq:m2-b}).': 'See the Module 1 equation to the Module 2 equation.',
+    }.items():
+        assert clean_latex(source) == want
+
+
+def test_a_reference_after_a_noun_of_another_kind_keeps_its_target():
+    for source, want in {
+        r'This is the same section \cref{ch:M2} covers.': 'This is the same section Module 2 covers.',
+        r'The architecture figure \ref{fig_arch} shows it.': 'The architecture figure shows it.',
+        r'The Bellman equations \eqref{eq:m1-a} and \eqref{eq:m2-b} agree.': 'The Bellman equations agree.',
+    }.items():
+        assert clean_latex(source) == want
+
+
+def test_a_wrapped_line_is_not_a_new_sentence():
+    assert clean_latex('It holds with\n\\cref{eq:m8-x}, then stops.').split() == 'It holds with the Module 8 equation, then stops.'.split()
+    assert clean_latex('It holds.\n\\cref{eq:m8-x} stops.').split()[2] == 'The'
+    assert clean_latex('It holds\n\n\\cref{eq:m8-x} stops.').split()[2] == 'The'
+    assert clean_latex(r'\textbf{When It Breaks:} \cref{eq:m8-x} stops.').endswith('The Module 8 equation stops.')
+    # a wrapped apposition is still an apposition
+    assert 'Module' not in clean_latex('minimise the DPO loss\n\\eqref{eq:m8-x} by descent')
+
+
+def test_listings_of_every_kind_reach_the_deck_as_written():
+    for source, code in (
+        ('\\begin{verbatim}\nall:\n\ttrue\n\\end{verbatim}', 'all:\n\ttrue'),
+        ('\\begin{verbatim}\nAsk:\n```json\n{"a": 1}\n```\n\\end{verbatim}', 'Ask:\n```json\n{"a": 1}\n```'),
+        ('\\begin{minted}{c#}\nint x = 1;\n\\end{minted}', 'int x = 1;'),
+        ('\\begin{minted}[linenos] {python}\nx = 1\n\\end{minted}', 'x = 1'),
+        ('\\begin{lstlisting}[language=Python, caption={Index a[0]}]\nx = a[0]\n\\end{lstlisting}', 'x = a[0]'),
+        ('\\begin{verbatim}[INFO] ok\\end{verbatim}', '[INFO] ok'),
+        ('\\begin{sqlcode}\nSELECT 5 % 2 -- n\n\\end{sqlcode}', 'SELECT 5 % 2 -- n'),
+        ('\\begin{Verbatim}[fontsize=\\small]\na_b --x ~ $y$\n\\end{Verbatim}', 'a_b --x ~ $y$'),
+    ):
+        deck = convert_latex_to_anki(clean_latex(source))
+        blocks = re.findall(r'<pre[^>]*>(.*?)</pre>', deck, re.S)
+        assert [html.unescape(b) for b in blocks] == [code], source
+
+
+def test_verb_reaches_the_deck_as_written():
+    for code in (r'^\$\d+$', r'echo "\$HOME"', r'\cite{smith2020}', r'\begin{tabular}{ll}', r'\footnote{note}',
+                 '`Hello ${name}`', 'SELECT `id` FROM t', 'a -- b', "end=''", r'\ldots', '<a> & b', '%matplotlib'):
+        deck = convert_latex_to_anki(clean_latex(rf'Use \verb|{code}| here.'))
+        assert [html.unescape(c) for c in re.findall(r'<code>(.*?)</code>', deck)] == [code]
+        assert deck.startswith('Use <code>') and deck.endswith('</code> here.')
+    two = convert_latex_to_anki(clean_latex(r'\verb|x=`pwd`| and \verb|y=`ls`|'))
+    assert re.findall(r'<code>(.*?)</code>', two) == ['x=`pwd`', 'y=`ls`']
+
+
+def test_texttt_with_markup_and_a_dollar_sign_reads_as_typed():
+    assert convert_latex_to_anki(clean_latex(r'run \texttt{f <\$KEY>} now')) == 'run <code>f &lt;&#36;KEY&gt;</code> now'
+    assert convert_latex_to_anki(clean_latex(r'run \texttt{tox -{}- -{}-no-cov} now')) == 'run <code>tox -- --no-cov</code> now'
+
+
+def test_nothing_held_leaks_out_of_a_formula():
+    assert clean_latex(r'$\text{\textasciitilde/data}$') == r'$\text{~/data}$'
+    assert clean_latex(r'$\verb|a_b| = 1$') == r'$\verb|a_b| = 1$'
+    assert clean_latex(r'$E[X] = \rule{2cm}{0.4pt}$') == r'$E[X] = \rule{2cm}{0.4pt}$'
+    assert clean_latex(r'Fill in: \rule{2cm}{0.4pt}.') == 'Fill in: ____.'
+    assert clean_latex(r"$P(\text{`yes'}) = f''(x) + \text{``no''}$") == r"""$P(\text{'yes'}) = f''(x) + \text{"no"}$"""
+
+
+def test_text_symbols_by_name():
+    for name, char in (('textasciicircum', '^'), ('textbar', '|'), ('textquotesingle', "'"), ('textunderscore', '_'),
+                       ('textbullet', '•'), ('textdollar', r'\$'), ('textless', '<'), ('textbackslash', '\\')):
+        assert clean_latex(rf'a\{name}{{}}b') == f'a{char}b', name
+
+
+def test_a_macro_before_a_command_or_a_formula_still_ends_there():
+    assert clean_latex(r'\foo\textbf{How} it works') == 'How it works'
+    assert clean_latex(r'\foo$x$ it works') == '$x$ it works'
+
+
+def test_single_quotes_do_not_pair_across_code():
+    assert clean_latex("The `foo` of users' data") == "The `foo` of users' data"
+    assert clean_latex("the `big' one") == "the 'big' one"
+
+
+def test_comments_are_not_structure(tmp_path):
+    f = tmp_path / '01_m1_x.tex'
+    f.write_text(
+        '\\begin{problem}[X-1.1]\nWhat is two plus two? % \\begin{solution}5\\end{solution}\n\\end{problem}\n'
+        '% \\begin{problem}Old draft\\end{problem}\n\\begin{solution}Four.\n\\begin{verbatim}\n%matplotlib inline\n'
+        '\\end{verbatim}\nSee \\url{http://x.org/a%20b}. 50\\% off.\n\\end{solution}\n')
+    (card,) = [c for c in ec.process_file(f, set())['cards'] if c['type'] == 'problem']
+    assert card['front'] == 'What is two plus two?'
+    assert card['back'].startswith('Four.') and '%matplotlib inline' in card['back'] and '50% off' in card['back']
+
+
+@pytest.mark.parametrize('env', ['problem', 'problembox', 'vignette', 'drill', 'exercise', 'checkpoint'])
+def test_a_solution_after_another_block_belongs_to_that_block(env):
+    content = (f'\\begin{{problem}}First question here?\\end{{problem}}\n\\begin{{{env}}}Other\\end{{{env}}}\n'
+               '\\begin{solution}Not mine.\\end{solution}')
+    assert ec._own_solution('First question here?', content[content.index('\\end{problem}'):], 15000, 'x') == (
+        'First question here?', None)
+
+
+def test_step_headings_after_a_layout_macro():
+    for lead in (r'\noindent', r'\medskip ', r'Init. \\[4pt] ', r'\vspace{2pt}'):
+        assert '**Step 1: Compute loss.**' in ec._mark_steps(lead + r'\textbf{Step 1: Compute loss.} $L = 0$.')
+    assert '**' not in ec._mark_steps(r'Carry \textbf{Step 1} into the next one.')
+
+
+def test_titles_are_clean_on_the_front_and_unchanged_in_the_id():
+    content = (r'\begin{keyconcept}[Human vs.\ AI]Body.\end{keyconcept}' r'\begin{redflag}[A 16\,GB trap---again]Body.\end{redflag}'
+               r'\term{Big~O \& more}{Growth.}' r"\begin{vignette}[The 98\% ``rule'']Body.\end{vignette}")
+    got = {}
+    for fn in (ec.extract_keyconcepts, ec.extract_redflags, ec.extract_terms, ec.extract_vignettes):
+        for c in fn(content, 's', 'vol0', 'ch01', set()):
+            got[c['type']] = c['front'].split('\n')[0]
+    assert got['keyconcept'] == 'Key Concept: Human vs. AI'
+    assert got['redflag'] == 'Warning: A 16 GB trap—again'
+    assert got['term'] == 'Define: Big O & more'
+    assert got['vignette'] == 'Case Study: The 98% "rule"'
+
+
+def test_a_brace_in_a_term_name_is_text():
+    assert [c['front'] for c in ec.extract_terms(r'\term{\{}{Opening brace.}', 's', 'vol0', 'ch01', set())] == ['Define: {']
+    assert ec.extract_terms(r'\term{ {} }{Nothing.}', 's', 'vol0', 'ch01', set()) == []
+
+
+def test_terms_that_differ_by_a_minus_sign_in_either_kind_of_math():
+    assert ec._term_key(r'Define: \(x y\)') != ec._term_key(r'Define: \(x-y\)')
+    assert ec._term_key('Define: $x y$') != ec._term_key('Define: $x-y$')
+    assert ec._term_key('Define: Fine-tuning') == ec._term_key('Define: fine tuning')
+
+
+def test_only_a_los_code_is_cut_from_a_checkpoint_question():
+    tag = ec._CHECKPOINT_LOS_TAG_RE
+    for tail in (r'\hfill\textit{(TA-1.1)}', r'\hfill\textit{(LOS TA-1.1, 1.2)}', r'\hfill \textit{(TA-1.1--TA-1.3)}',
+                 r'\hfill\textit{TA-1.1}', r'\hfill\textit{LOS TA-1.1}'):
+        assert tag.sub('', 'Estimate cost. ' + tail) == 'Estimate cost.', tail
+    assert 'Use GPT-4' in tag.sub('', r'Estimate cost. \hfill\textit{Use GPT-4}')
+
+
+def test_cloze_braces_do_not_end_the_deletion():
+    assert ec._part_cloze_braces(r'$\frac{a}{{{c1::\pi_\text{ref}}}(y)}$') == r'$\frac{a}{{{c1::\pi_\text{ref} }}(y)}$'
+    assert ec._part_cloze_braces(r'{{c1::x_{a_{b}}}} and {{c2::y}}') == r'{{c1::x_{a_{b} } }} and {{c2::y}}'
+    assert ec._part_cloze_braces(r'$\sqrt{{{c1::n}}}$') == r'$\sqrt{{{c1::n}}}$'
+
+
+def test_long_lines_do_not_break_inside_code():
+    from tooling.cards.wrap_long_lines import wrap_long_text
+    span = '`' + 'from agents import Agent, Runner, and, more ' * 5 + '`'
+    line = 'Connect an agent to the server with the SDK: ' + span + ' and then run it once more, please.'
+    wrapped = wrap_long_text(line)
+    assert span in wrapped and wrapped != line
+    code = '```python\n' + 'x = call(a, b, c) + ' * 20 + '\n```'
+    assert wrap_long_text(code) == code
+
+
+def test_the_rubric_heading_is_not_printed_twice():
+    content = (r'\begin{vignette}[T]Scenario text here.\end{vignette}\begin{solution}\textbf{Answer Rubric:} Q1: yes.\end{solution}')
+    (card,) = ec.extract_vignettes(content, 's', 'vol0', 'ch01', set())
+    assert card['back'].count('Answer Rubric') == 1 and card['back'].endswith('Q1: yes.')
+
+
+def test_formulas_that_touch_are_not_a_display():
+    assert clean_latex(r'($\sim$$50$\,MB on H100, $\sim$$200$ cycles)') == r'($\sim 50$ MB on H100, $\sim 200$ cycles)'
+    assert clean_latex('Then $$x = 1$$ and $y$.') == 'Then $$x = 1$$ and $y$.'
+    assert clean_latex(r'It costs \$5 and $x$ more.') == r'It costs \$5 and $x$ more.'

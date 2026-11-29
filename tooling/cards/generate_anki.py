@@ -252,7 +252,10 @@ def validate_html_fields(fields: list[str], card_id: str) -> list[str]:
 
 _PRE_STYLE = ('background:#f4f4f4;padding:10px;border-radius:4px;overflow-x:auto;white-space:pre-wrap;'
               'word-wrap:break-word;font-family:monospace;font-size:13px;line-height:1.4')
-_MARKDOWN_CODE_RE = re.compile(r'```[\w+-]*\n?(.*?)\n?```|(?<!`)`(?!`)([^`\n]+)`(?!`)', re.DOTALL)
+# A fence closes with as many backticks as it opened with, on a line of its own; so does a span of inline code.
+_MARKDOWN_CODE_RE = re.compile(
+    r'(?<!`)(?P<fence>`{3,})[\w+#.-]*\n(?P<block>.*?)\n?[ \t]*(?P=fence)(?!`)'
+    r'|(?<!`)(?P<tick>`+)(?!`)(?P<span>[^\n]+?)(?<!`)(?P=tick)(?!`)', re.DOTALL)
 # Characters that a later pass, or MathJax, would read as markup.
 _CODE_ENTITIES = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;', '$': '&#36;', '\\': '&#92;'})
 
@@ -261,16 +264,19 @@ def _hold_code(text: str) -> tuple[str, list[str]]:
     r"""Replace markdown code by placeholders; return the text and the HTML to put back.
 
     Code is literal text. Read as prose it lost ``\S`` and ``C:\temp``, ``--flag`` became
-    a dash, ``''`` a quotation mark, and ``d["$t"], "$5"`` a formula. Inline code may hold
-    an escaped currency sign (``\$``), which is how the card YAML writes one.
+    a dash, ``''`` a quotation mark, and ``d["$t"], "$5"`` a formula. Nothing is escaped in
+    code, so ``\$`` is the regular expression, not a currency sign.
     """
     held: list[str] = []
 
     def hold(m: re.Match) -> str:
-        if m.group(2) is not None:
-            held.append(f"<code>{m.group(2).replace(chr(92) + '$', '$').translate(_CODE_ENTITIES)}</code>")
+        span = m.group('span')
+        if span is not None:
+            if '`' in span and span.startswith(' ') and span.endswith(' '):
+                span = span[1:-1]   # the space that parts a backtick from the delimiter
+            held.append(f'<code>{span.translate(_CODE_ENTITIES)}</code>')
         else:
-            held.append(f'<pre style="{_PRE_STYLE}">{m.group(1).translate(_CODE_ENTITIES)}</pre>')
+            held.append(f'<pre style="{_PRE_STYLE}">{m.group("block").translate(_CODE_ENTITIES)}</pre>')
         return f'\x02CODE{len(held) - 1}\x02'
 
     return _MARKDOWN_CODE_RE.sub(hold, text), held

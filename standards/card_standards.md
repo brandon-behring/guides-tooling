@@ -315,12 +315,18 @@ The card-presentation fix automation skips cards containing these.
 
 - **Code is carried as written.** A listing (`minted`, `pycode`, `bashcode`, `sqlcode`,
   `jsoncode`, `lstlisting`, `verbatim`) becomes a fenced block, `\verb|..|` becomes inline
-  code; no pass reads inside them. `\texttt{..}` is still LaTeX: it becomes inline code when
+  code; no pass reads inside them, and nothing is escaped in them (`\$` in a code span is the
+  regular expression). A fence, or a span, is longer than any run of backticks it holds.
+  `\texttt{..}` is still LaTeX: it becomes inline code when
   it holds characters the deck would read as markup (`<`, `|`, a backslash, `--`, `''`).
 - **A problem's answer is its own.** The `solution` block is inside the problem or is the
   next block after it, with no other problem or vignette in between. A problem without one
   makes no card and is listed on stderr ("no solution of their own"): bold
   `Key Insight` / `Answer` paragraphs after the problem are not a solution block.
+- **TeX comments are not read.** They are removed before any structure is matched, so an `\item`
+  after a `%` on the same line is not on a card, as it is not in the PDF.
+- **Titles are text.** `vs.\ ` and `16\,GB` are cleaned on the front; the ID is made from the
+  title as written.
 
 ## Scaffolding levels
 

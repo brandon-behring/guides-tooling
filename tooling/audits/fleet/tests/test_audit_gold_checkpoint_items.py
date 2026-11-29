@@ -2,6 +2,8 @@ r"""G1's checkpoint items: both forms are seen (gt#25), words are counted as wri
 and a stub is a short item whose text is boilerplate across modules."""
 from __future__ import annotations
 
+import pytest
+
 from tooling.audits.fleet.audit_gold import (
     checkpoint_stubs, checkpoint_words, count_stub_checkpoint_items, iter_checkpoint_items)
 
@@ -287,3 +289,25 @@ def test_a_sentence_that_differs_only_by_its_own_module_number_or_los_code_is_on
     found = _guide(tmp_path, {f"0{n}_m{n}_x.tex": _numbered(n, t) for n, t in enumerate(["Caching", "Queues", "Locks"], 1)})
     # Another module's number is content: "Contrast this with Module 4" is asked once.
     assert sorted(los for _, los, _ in found.stubs) == ["TA-1.1", "TA-1.2", "TA-2.1", "TA-2.2", "TA-3.1", "TA-3.2"]
+
+
+def test_a_bare_own_number_and_another_los_code_are_content(tmp_path):
+    body = r"\item Give {n} real examples today. \hfill\textit{{(TA-{n}.1)}} \item Contrast with TA-9.{n} now. \hfill\textit{{(TA-{n}.2)}}"
+    found = _guide(tmp_path, {f"0{n}_m{n}_x.tex": body.format(n=n) for n in (1, 2, 3)})
+    assert found.total == 6 and found.stubs == []
+
+
+@pytest.mark.parametrize("pad", ["", "0"])
+def test_a_title_with_its_own_number_is_still_the_title(tmp_path, pad):
+    modules = {}
+    for n, title in enumerate(("Embeddings", "Attention Part 2", "Decoding"), 1):
+        modules[f"0{n}_m{pad}{n}_x.tex"] = (rf"\moduleheader{{m{n}}}{{{title}}}" "\n"
+                                       rf"\item What tools support {title}? \hfill\textit{{(TA-{n}.1)}}")
+    assert sorted(los for _, los, _ in _guide(tmp_path, modules).stubs) == ["TA-1.1", "TA-2.1", "TA-3.1"]
+
+
+@pytest.mark.parametrize("pad", ["", "0"])
+def test_a_zero_padded_module_number_is_the_modules_own_number(tmp_path, pad):
+    found = _guide(tmp_path, {f"0{n}_m{pad}{n}_x.tex": rf"\item Summarize Module {n} in one sentence. \hfill\textit{{(TA-{n}.1)}}"
+                              for n in (1, 2, 3)})
+    assert len(found.stubs) == 3

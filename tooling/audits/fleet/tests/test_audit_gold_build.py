@@ -107,7 +107,7 @@ def test_gb_removes_every_intermediate_of_the_job_before_building(tmp_path, monk
     # A main_digital.ind left by an older source stopped lualatex, so makeindex never ran
     # again and a guide with clean sources failed GB (practices_python_pro, 2026-11-28).
     root = _buildable_guide(tmp_path)
-    stale = ("ind", "ilg", "idx", "toc", "out", "fdb_latexmk", "fls", "bbl", "bcf", "aux", "blg", "run.xml")
+    stale = ("ind", "ilg", "idx", "toc", "lof", "lot", "lol", "out", "fdb_latexmk", "fls", "bbl", "bcf", "aux", "blg", "run.xml")
     for ext in stale:
         (root / "guide" / f"main_digital.{ext}").write_text("left by an older build", encoding="utf-8")
     seen: list[str] = []
@@ -117,5 +117,5 @@ def test_gb_removes_every_intermediate_of_the_job_before_building(tmp_path, monk
         (root / "guide" / "main_digital.log").write_text("", encoding="utf-8")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
     monkeypatch.setattr(audit_gold.subprocess, "run", run)
-    check_gate_build(root)
+    assert check_gate_build(root).passed
     assert seen == []

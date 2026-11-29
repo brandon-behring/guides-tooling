@@ -624,14 +624,15 @@ _XREF_ONE = rf'(?:(?<![A-Za-z]){_XREF_WORD}\s+|\\S\s*|§\s*)?{_XREF_CMD}'
 # A list or a range of references. A bare comma joins only a reference with no noun of its
 # own: in "Unlike Figure~\ref{a}, Figure~\ref{b} uses ..." the comma ends a clause.
 _XREF_SEQ_RE = re.compile(
-    rf'{_XREF_ONE}(?:\s*(?:--|–|/|,?\s+and|,?\s+to)\s*{_XREF_ONE}|\s*,\s*{_XREF_BARE})*'
+    rf'{_XREF_ONE}(?:(?:\s*(?:--|–|/)|\s*,\s+(?:and|to)|\s+(?:and|to))\s*{_XREF_ONE}|\s*,\s*{_XREF_BARE})*'
 )
 _XREF_PAREN_RE = re.compile(
     rf'(\s*)([(\[])((?:(?:see(?:\s+also)?|cf\.?|from|in|via|per|recall)\s+)?)({_XREF_SEQ_RE.pattern})\s*[)\]]',
     re.IGNORECASE,
 )
 # "Eq.~(\ref{eq:loss})": the number in parentheses is the reference itself.
-_XREF_WORD_PAREN_RE = re.compile(rf'((?<![A-Za-z]){_XREF_WORD})[~ ]*\(\s*({_XREF_CMD})\s*\)')
+_XREF_WORD_PAREN_RE = re.compile(rf'(?<![A-Za-z])({_XREF_WORD})[~ ]*\(\s*({_XREF_CMD})\s*\)')
+_XREF_NEXT_PAREN_RE = re.compile(rf'({_XREF_CMD})([~ ]*(?:--|–|,|,?[~ ]+and|,?[~ ]+to)[~ ]*)\(\s*({_XREF_CMD})\s*\)')
 _XREF_KIND = {
     'eq': 'equation', 'fig': 'figure', 'tab': 'table', 'tbl': 'table', 'alg': 'algorithm', 'def': 'definition',
     'prop': 'proposition', 'thm': 'theorem', 'lem': 'lemma', 'cor': 'corollary', 'lst': 'listing',
@@ -663,14 +664,15 @@ _XREF_GOVERNOR_RE = re.compile(
     r'|apply|applies|applying|plug|substitut(?:e|es|ing)|combin(?:e|es|ing)|compar(?:e|es|ing)|consider|check'
     r'|differentiat(?:e|ing)|integrat(?:e|ing)|evaluat(?:e|ing)|expand(?:ing)?|rewrit(?:e|ing)|solv(?:e|ing)'
     r'|yields?|gives?|recovers?|reproduces?|satisf(?:y|ies)|impl(?:y|ies)|becomes?|obtain(?:s|ing)?'
-    r'|equations?|eqs?\.?)|^|[.!?:;,(]\s*|\n\s*)\s*$', re.IGNORECASE
+    r'|equations?|eqs?\.?)|^|[.!?:;,(]\s*|\n[ \t]*\n|\\item)\s*$', re.IGNORECASE
 )
 _PAREN_GOVERNOR_RE = re.compile(
     r'\b(?:from|in|into|of|by|to|via|with|using|substitut(?:e|es|ing)|combin(?:e|es|ing)|and|or)\s*$', re.IGNORECASE
 )
 _DETERMINER_END_RE = re.compile(r"(?:\b(?:the|this|that|these|those|our|its|their|each|every)|'s)\s+$", re.IGNORECASE)
 _MODIFIED_NOUN_END_RE = re.compile(r'\b(?:the|this|that|our|its|an?)\s+(?:[\w-]+\s+){1,3}$', re.IGNORECASE)
-_SENTENCE_START_RE = re.compile(r'(?:^|[.!?][}\'"”’)\]]*\s+|\n\s*(?:-\s+)?)$')
+_SENTENCE_START_RE = re.compile(
+    r'(?:^\s*|[.!?][}\'"”’)\]]*\s+|:\}\s*|\n[ \t]*\n\s*|\\item\s*(?:\[[^\]]*\]\s*)?|\\(?:begin|end)\{[^{}]*\}\s*|\*\*\s+|\n\s*-\s+)$')
 
 
 def _word_kind(word: str) -> str | None:
@@ -689,6 +691,23 @@ def _target_kind(ref: re.Match) -> str | None:
     if ref.group(0).startswith('\\eqref'):
         return 'equation'
     return _XREF_KIND.get(ref.group(1).split(',')[0].strip().partition(':')[0].lower())
+
+
+def _xref_word_paren(m: re.Match) -> str:
+    r'''"Eq.~(\ref{eq:a})": the parentheses belong to the number. After a lowercase noun of another kind they hold an
+    aside: "The algorithm (\cref{ch:M1}) is linear." '''
+    word, ref = m.group(1), m.group(2)
+    kind = _word_kind(word)
+    if word[0].isupper() or (kind and kind == _target_kind(re.match(_XREF_CMD, ref))):
+        return f'{word} {ref}'
+    return m.group(0)
+
+
+def _xref_next_paren(m: re.Match) -> str:
+    "The second number of a range or pair whose first is already bare and led by a noun."
+    led = re.search(rf'(?<![A-Za-z]){_XREF_WORD}[~ ]+$', m.string[:m.start()]) or re.search(
+        rf'{_XREF_CMD}[~ ]*(?:--|–|,|,?[~ ]+and|,?[~ ]+to)[~ ]*$', m.string[:m.start()])
+    return f'{m.group(1)}{m.group(3)}{m.group(4)}' if led else m.group(0)
 
 
 def _xref_paren(m: re.Match) -> str:
@@ -728,10 +747,12 @@ def _expand_xref_seq(m: re.Match) -> str:
     if not items:
         return ''
     word = re.match(rf'({_XREF_WORD})\s', src)
-    if word and len(refs) == 1 and word.group(1)[0].islower() and _MODIFIED_NOUN_END_RE.search(before):
-        if _word_kind(word.group(1)) == _target_kind(refs[0]):
+    if word and word.group(1)[0].islower() and _MODIFIED_NOUN_END_RE.search(before):
+        kind = _word_kind(word.group(1))
+        if items == ['the guide'] or (kind and all(kind == _target_kind(ref) for ref in refs)):
             return word.group(1)     # "the Bellman equation \eqref{..}": the noun phrase already names it
-        return f"{word.group(1)} {items[0]}"   # "the same table \cref{ch:M2} uses": the noun is prose
+        if len(refs) == 1:
+            return f"{word.group(1)} {items[0]}"   # "the same table \cref{ch:M2} uses": the noun is prose
     if _DETERMINER_END_RE.search(before) and items[0].startswith('the '):
         items[0] = items[0][4:]
     out = items[0] if len(items) == 1 else ', '.join(items[:-1]) + ' and ' + items[-1]
@@ -752,7 +773,8 @@ _LISTING_LANGS = {'verbatim': '', 'Verbatim': '', 'lstlisting': '', 'minted': ''
                   'bashcode': 'bash', 'sqlcode': 'sql', 'jsoncode': 'json'}
 _LISTING_RE = re.compile(
     r'\\begin\{(?P<env>' + '|'.join(_LISTING_LANGS) + r')(?P<star>\*?)\}'
-    r'(?P<opt>\[[^\]]*\])?(?P<arg>\{[^{}\n]*\})?(?P<code>(?s:.*?))\\end\{(?P=env)(?P=star)\}')
+    r'(?P<opt>\[(?:[^\[\]{}]|\{[^{}]*\}|\[[^\[\]]*\])*\])?(?:[ \t]*(?P<arg>\{[^{}\n]*\}))?'
+    r'(?P<code>(?s:.*?))\\end\{(?P=env)(?P=star)\}')
 
 
 def _listing_fence(m: re.Match) -> str:
@@ -765,19 +787,24 @@ def _listing_fence(m: re.Match) -> str:
         lang = named.group(1).lower() if named else ''
     elif m.group('arg'):             # verbatim and the \newminted environments take no argument
         code = m.group('arg') + code
-    lines = [line.rstrip() for line in code.expandtabs(4).split('\n')]
+    if m.group('env') == 'verbatim':   # and verbatim no option
+        code = (m.group('opt') or '') + code
+    lines = [line.rstrip() for line in code.split('\n')]
     while lines and not lines[0]:
         lines.pop(0)
     while lines and not lines[-1]:
         lines.pop()
-    return f'```{lang}\n' + textwrap.dedent('\n'.join(lines)) + '\n```'
+    # A listing can hold a fence of its own (a prompt template with ```json in it).
+    fence = '`' * max([3, *(len(run) + 1 for run in re.findall(r'`{3,}', code))])
+    return f'{fence}{lang}\n' + textwrap.dedent('\n'.join(lines)) + f'\n{fence}'
 
 
 # What is not read as LaTeX, in one scan from the left: a listing, ``\verb|..|``, an escape
 # (``\%`` is not a comment; in ``\\%`` the backslashes are a line break and the comment is
 # real), a comment. Whichever starts first wins, so a commented-out listing is a comment.
 _LITERAL_RE = re.compile(
-    _LISTING_RE.pattern + r'|\\verb\*?(?P<delim>[^A-Za-z0-9\s*])(?P<content>[^\n]+?)(?P=delim)|\\.|(?P<comment>%[^\n]*)')
+    _LISTING_RE.pattern + r'|\\verb\*?(?P<delim>[^A-Za-z0-9\s*])(?P<content>[^\n]+?)(?P=delim)'
+    r'|\\(?:url|nolinkurl|path|href)\*?\{[^{}\n]*\}|\\.|(?P<comment>%[^\n]*)')
 
 
 def _strip_comments(text: str) -> str:
@@ -795,7 +822,8 @@ def _mark_steps(text: str) -> str:
     out, pos = [], 0
     for m in _STEP_RE.finditer(text):
         line = text[text.rfind('\n', 0, m.start()) + 1:m.start()]
-        if line.strip() and not re.search(r'(?:[.!?:;]|\\\\|\\item)\s*$', line):
+        line = re.sub(r'\\(?:noindent|par|(?:small|med|big)skip|[hv]space\*?\{[^{}]*\})(?![A-Za-z])\s*', '', line)
+        if line.strip() and not re.search(r'(?:[.!?:;]|\\\\(?:\[[^\]]*\])?|\\item)\s*$', line):
             continue
         span = _extract_balanced_braces(text, m.end() - 1)
         if span is None or m.start() < pos:
@@ -852,7 +880,7 @@ def _own_solution(body: str, rest: str, window: int, where: str) -> tuple[str, s
     if inside:
         return (body[:inside.start()] + body[inside.end():]).strip(), inside.group(1).strip()
     after = _SOLUTION_RE.search(rest[:window])
-    if after and not re.search(r'\\begin\{(?:problem|problembox|vignette)\}', rest[:after.start()]):
+    if after and not re.search(r'\\begin\{(?:problem|problembox|vignette|drill|exercise|checkpoint)\}', rest[:after.start()]):
         return body, after.group(1).strip()
     _missing_solution_warnings.append(where)
     return body, None
@@ -878,7 +906,8 @@ def _hold_code_ligatures(text: str) -> str:
         span = _extract_balanced_braces(text, m.end() - 1)
         if span is None:
             continue
-        content = re.sub(r'-{2,}', lambda run: '\x01HYPHEN\x02' * len(run.group(0)), text[span[0]:span[1]])
+        content = re.sub(r'-(?:\{\}-)+', lambda run: run.group(0).replace('{}', ''), text[span[0]:span[1]])
+        content = re.sub(r'-{2,}', lambda run: '\x01HYPHEN\x02' * len(run.group(0)), content)
         if '``' not in content:
             content = content.replace("''", '\x01APOS\x02\x01APOS\x02')
         text = text[:span[0]] + content + text[span[1]:]
@@ -928,6 +957,13 @@ def _rule(m: re.Match) -> str:
     return '' if re.search(r'width|^\s*0(?:\.0*)?(?:pt|em|ex|cm|mm)?\s*$', m.group(1)) else '____'
 
 
+def _inline_code(code: str) -> str:
+    "``code`` as a markdown code span: in more backticks than any run inside it holds."
+    tick = '`' * (max([0, *map(len, re.findall(r'`+', code))]) + 1)
+    pad = ' ' if code.startswith('`') or code.endswith('`') else ''
+    return f'{tick}{pad}{code}{pad}{tick}'
+
+
 def clean_latex(text: str) -> str:
     """Clean LaTeX artifacts from text for card display."""
     # Handle tikzpicture environments first (render to embedded images)
@@ -936,10 +972,10 @@ def clean_latex(text: str) -> str:
 
     # Listings and ``\verb|..|`` are literal text: held aside before any pass can read them
     # as LaTeX (``\verb|\ldots|`` is seven characters, not an ellipsis; their % is no
-    # comment). A listing comes back as a fenced block at the end, a ``\verb`` as inline
-    # code where the in-place conversion stood. Comments go in the same scan.
+    # comment). A listing comes back as a fenced block at the end and a ``\verb`` as inline
+    # code, after the last pass that strips commands. Comments go in the same scan.
     _listings: list[str] = []
-    _verbs: list[str] = []
+    _verbs: list[re.Match] = []
 
     def _hold_literal(m: re.Match) -> str:
         if m.group('comment'):
@@ -948,7 +984,7 @@ def clean_latex(text: str) -> str:
             _listings.append(_listing_fence(m))
             return f'\n\n\x01LISTING{len(_listings) - 1}\x02\n\n'
         if m.group('delim'):
-            _verbs.append(m.group('content'))
+            _verbs.append(m)
             return f'\x01VERB{len(_verbs) - 1}\x02'
         return m.group(0)
 
@@ -981,7 +1017,6 @@ def clean_latex(text: str) -> str:
     # so `\textbackslash n` renders as `\n` (not `\ n`). Consume the optional
     # trailing `{}` or a single whitespace char to match LaTeX's behavior.
     text = _TEXT_SYMBOL_RE.sub(lambda m: _TEXT_SYMBOLS[m.group(1)], text)
-    text = _RULE_RE.sub(_rule, text)
     text = text.replace(r'\&', '\x01AMP\x02')
     text = text.replace(r'\#', '\x01HASH\x02')
     text = text.replace(r'\_', '\x01USCORE\x02')
@@ -1067,6 +1102,11 @@ def clean_latex(text: str) -> str:
         glue = ' ' if re.search(r'\\[a-zA-Z]+$', m.string[max(0, m.start() - 40):m.start()]) else ''
         return f'{glue}__MATH_REGION_{len(_math_regions) - 1}__'
 
+    # ``$\sim$$50$`` is two formulas that touch, not a display: read as one, or the ``$$`` pairs
+    # with the next such pair and the words between them become a formula.
+    touching = re.compile(r'(?<![\$\\])\$([^$\n]+)\$\$([^$\n]+)\$(?!\$)')
+    while (joined := touching.sub(r'$\1 \2$', text)) != text:
+        text = joined
     text = re.sub(r'\\\[.+?\\\]', _preserve_math, text, flags=re.DOTALL)
     # ``\(..\)`` is inline math as much as ``$..$``: unprotected, ``\(\to\)`` came out as ``\( \)``.
     text = re.sub(r'(?<!\\)\\\(.+?\\\)', _preserve_math, text, flags=re.DOTALL)
@@ -1087,6 +1127,7 @@ def clean_latex(text: str) -> str:
         _preserve_math, text, flags=re.DOTALL
     )
 
+    text = _RULE_RE.sub(_rule, text)   # after math: ``____`` in a formula is a subscript error
     text = _NO_OUTPUT_RE.sub('', text)
     text = _hold_code_ligatures(text)
 
@@ -1097,13 +1138,16 @@ def clean_latex(text: str) -> str:
     # Cross-references (before ``~``/dash rewriting so ranges and ties are visible).
     text = re.sub(r'~(?=\\(?:[Cc]ref|autoref|eqref|nameref|pageref|ref|S)\b)', ' ', text)
     text = re.sub(r'\\hyperref\[[^\]]*\]\{([^{}]*)\}', r'\1', text)
-    text = _XREF_WORD_PAREN_RE.sub(r'\1 \2', text)
+    text = re.sub(r'~(?=\(\s*\\(?:[Cc]ref|autoref|eqref|ref)\b)', ' ', text)
+    text = _XREF_WORD_PAREN_RE.sub(_xref_word_paren, text)
+    while (joined := _XREF_NEXT_PAREN_RE.sub(_xref_next_paren, text)) != text:   # "Eqs. (1)--(2)"
+        text = joined
     text = _XREF_PAREN_RE.sub(_xref_paren, text)
     text = _XREF_SEQ_RE.sub(_expand_xref_seq, text)
 
     # Common LaTeX artifacts
     text = text.replace('``', '"').replace("''", '"')
-    text = re.sub(r"(?<!`)`([^`\n]{1,80}?)'(?!\w)", r"'\1'", text)
+    text = re.sub(r"(?<![`\w])`(?=\S)([^`\n]{1,80}?)'(?!\w)", r"'\1'", text)
     text = re.sub(r'---', '—', text)
     text = re.sub(r'--', '–', text)
     text = re.sub(r'~', ' ', text)
@@ -1207,8 +1251,9 @@ def clean_latex(text: str) -> str:
         # The content is still LaTeX: its ``\ldots`` is an ellipsis (a ``\verb``'s is not).
         content = re.sub(r'\\(?:ldots|dots|textellipsis)(?![A-Za-z])(?:\{\})?', '…', content)
         markup = any(c in content for c in "<>|&") or re.search('\x01(?:HYPHEN|APOS|BACKSLASH|AMP|TILDE)\x02', content)
-        if markup and '`' not in content and '__MATH_REGION_' not in content:
+        if markup and not re.search('`|__MATH_REGION_|\x01VERB', content):
             content = re.sub(r'\\(?:hspace\*?\{[^{}]*\}|q?quad(?![A-Za-z]))', ' ', content)
+            content = content.replace('\x01DOLLAR\x02', '\x01CODEDOLLAR\x02')   # nothing is escaped inside code
             return '`' + re.sub(r'\s*\n\s*', ' ', content).strip() + '`'
         # ``COPY . .`` and ``pip install -e .``: a space before punctuation is part of the
         # code, not the residue of a stripped citation (see _PUNCT_END).
@@ -1233,23 +1278,6 @@ def clean_latex(text: str) -> str:
     text = re.sub(r'\\item\s*\[\s*\]\s*', r'\n- ', text)
     text = re.sub(r'\\item\s*\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\s*', r'\n- **\1** ', text)
     text = re.sub(r'\\item\s*', '\n- ', text)
-
-    # ``\verb<delim>content<delim>`` — LaTeX inline-verbatim. The delimiter is
-    # any non-alphanumeric, non-space character. Convert to inline backticks
-    # so the content (often containing ``<>|``) survives downstream HTML
-    # processing intact. Use a backreference so we close on the same delimiter
-    # that opened the verb region.
-    def _verb_to_backticks(match: "re.Match[str]") -> str:
-        content = _verbs[int(match.group(1))]
-        # Pick a backtick wrapping that won't collide with any backticks in
-        # content. Single ` works for >99% of cases; double `` falls back when
-        # content has a single `.
-        if "`" not in content:
-            return f"`{content}`"
-        if "``" not in content:
-            return f"``{content}``"
-        return content  # extreme corner case — no safe wrap, just inline
-    text = re.sub('\x01VERB(\\d+)\x02', _verb_to_backticks, text)
 
     # Code-like environments: wrap content in fenced code blocks so that
     # downstream HTML-escape passes don't mangle ``<``/``>`` (e.g. Cypher
@@ -1449,6 +1477,8 @@ def clean_latex(text: str) -> str:
     # === RESTORE PROTECTED CODE BLOCKS ===
     for i, fence in enumerate(_listings):
         text = text.replace(f'\x01LISTING{i}\x02', fence)
+    for i, verb in enumerate(_verbs):
+        text = text.replace(f'\x01VERB{i}\x02', _inline_code(verb.group('content')))
     for i, region in enumerate(_code_regions):
         text = text.replace(f'__CODE_BLOCK_{i}__', region)
 
@@ -1463,18 +1493,26 @@ def clean_latex(text: str) -> str:
     # math delimiters, so a bare currency $ turned prose into math on the card.
     # convert_latex_to_anki renders an escaped \$ outside math as a literal $.
     text = text.replace('\x01PERCENT\x02', '%').replace('\x01DOLLAR\x02', r'\$').replace('\x01CODESPACE\x02', ' ')
+    text = text.replace('\x01CODEDOLLAR\x02', '$')
     text = text.replace('\x01TILDE\x02', '~').replace('\x01HYPHEN\x02', '-').replace('\x01APOS\x02', "'")
 
     # === RESTORE PROTECTED MATH REGIONS ===
     # Math stays as ``$...$`` / ``$$...$$`` / ``\[...\]`` in the YAML so
     # yaml_to_apkg.py can apply its MathJax delimiter conversion at export.
-    for i, region in enumerate(_math_regions):
+    for i, region in reversed(list(enumerate(_math_regions))):   # a region can hold an earlier one
         # Escapes stay escaped in math: a bare ``{`` is an invisible group, a bare
         # ``_`` a subscript, ``&`` a column break and ``#`` an error. (The deck
         # converter de-escapes the arguments of \text and \texttt.)
         for sentinel, escape in (('PERCENT', r'\%'), ('DOLLAR', r'\$'), ('LBRACE', r'\{'), ('RBRACE', r'\}'),
                                  ('USCORE', r'\_'), ('HASH', r'\#'), ('AMP', r'\&')):
             region = region.replace(f'\x01{sentinel}\x02', escape)
+        region = region.replace('\x01TILDE\x02', '~').replace('\x01BACKSLASH\x02', r'\backslash ')
+        region = re.sub('\x01VERB(\\d+)\x02', lambda v: _verbs[int(v.group(1))].group(0), region)
+        region = re.sub('\x01LISTING(\\d+)\x02', lambda v: _listings[int(v.group(1))], region)
+        # ``\text{`yes'}``: a backtick in a formula is an opening quote, and the deck reads it as code.
+        if '```' not in region:
+            region = re.sub(r'\\(?:text\w*|mbox)\{[^{}]*\}', lambda t: re.sub("``|''", '"', t.group(0)), region)
+            region = region.replace('`', "'")
         text = text.replace(f'__MATH_REGION_{i}__', region)
 
     # === RESTORE LATEX-LITERAL ESCAPE SENTINELS ===
@@ -1489,6 +1527,14 @@ def clean_latex(text: str) -> str:
     text = text.strip()
 
     return text
+
+
+def _title(raw: str) -> str:
+    r"""A title as it stands on a card: ``vs.\ Agents`` and ``16\,GB`` are not text. The card's ID
+    is made from the title as written, so cleaning the front leaves the ID alone."""
+    if not re.search(r"[\\~]|--|``|''", raw):
+        return raw
+    return ' '.join(clean_latex(raw).split())
 
 
 def extract_terms(content: str, source_file: str, volume: str, chapter: str, seen_ids: set) -> list[dict[str, Any]]:
@@ -1521,6 +1567,8 @@ def extract_terms(content: str, source_file: str, volume: str, chapter: str, see
             continue
         if '{' in name:  # formatting around or inside the name; math is kept as written
             name = clean_latex(name)
+        if not name:
+            continue
         def_open = opening.end() - 1  # index of the '{' opening the definition body
         span = _extract_balanced_braces(content, def_open)
         if span is None:
@@ -1551,7 +1599,7 @@ def extract_terms(content: str, source_file: str, volume: str, chapter: str, see
         cards.append({
             'type': 'term',
             'id': card_id,
-            'front': f"Define: {name}",
+            'front': f"Define: {_title(name)}",
             'back': keep_full(definition, 400, card_id, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
@@ -1600,7 +1648,7 @@ def extract_redflags(content: str, source_file: str, volume: str, chapter: str, 
         cards.append({
             'type': 'redflag',
             'id': card_id,
-            'front': f"Warning: {title}",
+            'front': f"Warning: {_title(title)}",
             'back': keep_full(body, 500, card_id, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
@@ -1756,7 +1804,7 @@ def extract_problems(content: str, source_file: str, volume: str, chapter: str, 
         cards.append({
             'type': 'problem',
             'id': card_id,
-            'front': f"**{title}**\n\n{keep_full(problem_clean, 750, card_id, 'front')}",
+            'front': f"**{_title(title)}**\n\n{keep_full(problem_clean, 750, card_id, 'front')}",
             'back': keep_full(solution_clean, 8000, card_id, 'back'),
             'los_id': None,  # problembox doesn't have LOS ID
             'source': source_file,
@@ -1825,8 +1873,9 @@ def extract_vignettes(content: str, source_file: str, volume: str, chapter: str,
             # the candidate solution. Without this guard a solution-less vignette
             # wrongly adopts the NEXT problem's worked answer as its rubric.
             gap = search_window[:solution_match.start()]
-            if not re.search(r'\\begin\{(?:problem|problembox|vignette)\}', gap):
+            if not re.search(r'\\begin\{(?:problem|problembox|vignette|drill|exercise|checkpoint)\}', gap):
                 solution = clean_latex(solution_match.group(1).strip())
+                solution = re.sub(r'^(?:\*\*)?Answer Rubric[.:]?(?:\*\*)?[.:]?\s*', '', solution)   # the heading is ours
 
         # Split at first question marker for better card structure
         scenario_raw, questions_raw = split_at_questions(body)
@@ -1836,12 +1885,12 @@ def extract_vignettes(content: str, source_file: str, volume: str, chapter: str,
             scenario = clean_latex(scenario_raw)
             questions = clean_latex(questions_raw)
 
-            front_text = f"Case Study: {title}\n\n{scenario}"
+            front_text = f"Case Study: {_title(title)}\n\n{scenario}"
             back_text = questions
         else:
             # No clear question split, use full body as back
             body_cleaned = clean_latex(body)
-            front_text = f"Case Study: {title}"
+            front_text = f"Case Study: {_title(title)}"
             # Vignettes pose their questions as a bare enumerate (no
             # \textbf{Question} marker), so the whole body lands here.
             back_text = body_cleaned
@@ -2042,7 +2091,7 @@ def extract_formulacards(content: str, source_file: str, volume: str, chapter: s
         cards.append({
             'type': 'formula',
             'id': card_id,
-            'front': f"Formula: {title}",
+            'front': f"Formula: {_title(title)}",
             'back': keep_full(body, 600, card_id, 'back'),
             'source': source_file,
             'tags': ['type:formula', f'formula:{slugify(title, 30).lower()}']
@@ -2329,7 +2378,7 @@ def extract_sixtysec(content: str, source_file: str, volume: str, chapter: str, 
         cards.append({
             'type': 'sixtysec',
             'id': card_id,
-            'front': f"60s Explain: {concept}",
+            'front': f"60s Explain: {_title(concept)}",
             'back': keep_full(body, 500, card_id, 'back'),
             'source': source_file,
             'tags': ['type:sixtysec', 'type:explanation']
@@ -2501,7 +2550,7 @@ def extract_keyconcepts(content: str, source_file: str, volume: str, chapter: st
                     tags.append(f'los:{single_los.replace(" ", "_")}')
 
         # Convert title to question for better recall prompting
-        front_question = _title_to_question(title)
+        front_question = _title_to_question(_title(title))
 
         # The canonical 3-part form (Core Insight + Why It Matters + When It
         # Breaks) easily reaches 800-1000 chars, so the review limit is 1500,
@@ -2548,7 +2597,7 @@ def extract_pitfalls(content: str, source_file: str, volume: str, chapter: str, 
         cards.append({
             'type': 'pitfall',
             'id': card_id,
-            'front': f"Pitfall: {title}",
+            'front': f"Pitfall: {_title(title)}",
             'back': keep_full(body, 500, card_id, 'back'),
             'source': source_file,
             'tags': ['type:pitfall', 'type:mistake']
@@ -2594,7 +2643,7 @@ def extract_decisiontrees(content: str, source_file: str, volume: str, chapter: 
         cards.append({
             'type': 'decisiontree',
             'id': card_id,
-            'front': f"Decision: {title}",
+            'front': f"Decision: {_title(title)}",
             'back': keep_full(body, 800, card_id, 'back'),
             'source': source_file,
             'los_id': los_id.strip() if los_id else None,
@@ -2633,7 +2682,7 @@ def extract_interviewtips(content: str, source_file: str, volume: str, chapter: 
         cards.append({
             'type': 'interviewtip',
             'id': card_id,
-            'front': f"Interview Tip: {title}",
+            'front': f"Interview Tip: {_title(title)}",
             'back': keep_full(body, 400, card_id, 'back'),
             'source': source_file,
             'tags': ['type:interviewtip', 'type:strategy']
@@ -2679,7 +2728,7 @@ def extract_actuarialbridges(content: str, source_file: str, volume: str, chapte
         cards.append({
             'type': 'actuarialbridge',
             'id': card_id,
-            'front': f"SOA Bridge: {title}",
+            'front': f"SOA Bridge: {_title(title)}",
             'back': keep_full(body, 800, card_id, 'back'),
             'interview_leverage': interview_leverage,
             'source': source_file,
@@ -2692,6 +2741,22 @@ def extract_actuarialbridges(content: str, source_file: str, volume: str, chapte
 # =============================================================================
 # VOL_META_TECH_SCREEN SPECIFIC EXTRACTORS
 # =============================================================================
+
+def _part_cloze_braces(text: str) -> str:
+    r"""``{{c1::\pi_\text{ref}}}`` → ``{{c1::\pi_\text{ref} }}``. Anki ends a deletion at the first
+    ``}}``, so a brace that closes a group inside it must not touch the ones that close it."""
+    out, pos = [], 0
+    for m in re.finditer(r'\{\{c\d+::', text):
+        depth, i = 0, m.end()
+        while i < len(text) and not (depth == 0 and text.startswith('}}', i)):
+            depth += {'{': 1, '}': -1}.get(text[i], 0) if text[i - 1] != '\\' else 0
+            i += 1
+        if i < len(text) and m.start() >= pos:
+            inner = re.sub(r'\}(?=\})', '} ', text[m.end():i])
+            out += [text[pos:m.end()], inner, ' ' if inner.endswith('}') else '']
+            pos = i
+    return ''.join(out) + text[pos:]
+
 
 def extract_clozeterms(content: str, source_file: str, volume: str, chapter: str, seen_ids: set) -> list[dict[str, Any]]:
     r"""Extract cloze deletion cards from LaTeX content.
@@ -2767,7 +2832,7 @@ def extract_clozeterms(content: str, source_file: str, volume: str, chapter: str
         cards.append({
             'type': 'cloze',
             'id': card_id,
-            'front': f"{name}: {definition}",  # Cloze deletions in definition
+            'front': f"{_title(name)}: {_part_cloze_braces(definition)}",  # Cloze deletions in definition
             'back': back_text,  # Optional \clozeback{} explanatory body
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
@@ -2816,7 +2881,7 @@ def extract_termbi(content: str, source_file: str, volume: str, chapter: str, se
         cards.append({
             'type': 'termbi',
             'id': card_id_1,
-            'front': f"Define: {term}",
+            'front': f"Define: {_title(term)}",
             'back': keep_full(definition, 400, card_id_1, 'back'),
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
@@ -2844,9 +2909,9 @@ def extract_termbi(content: str, source_file: str, volume: str, chapter: str, se
             first_phrase = ''
         # Build descriptive back: "Term (context)" if term is short
         if len(term) < 15 and first_phrase and first_phrase.lower() != term.lower():
-            reverse_back = f"{term} ({first_phrase})"
+            reverse_back = f"{_title(term)} ({first_phrase})"
         else:
-            reverse_back = term
+            reverse_back = _title(term)
         cards.append({
             'type': 'termbi',
             'id': card_id_2,
@@ -2919,7 +2984,7 @@ def extract_levelcards(content: str, source_file: str, volume: str, chapter: str
         cards.append({
             'type': 'levelcard',
             'id': card_id,
-            'front': f"IC4 vs IC5: {title}",
+            'front': f"IC4 vs IC5: {_title(title)}",
             'back': body,  # Already formatted as table, don't truncate
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
@@ -2986,7 +3051,7 @@ def extract_comparisoncards(content: str, source_file: str, volume: str, chapter
         cards.append({
             'type': 'comparison',
             'id': card_id,
-            'front': f"Compare: {title}",
+            'front': f"Compare: {_title(title)}",
             'back': body,
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
@@ -3023,7 +3088,7 @@ def extract_comparisoncards(content: str, source_file: str, volume: str, chapter
             cards.append({
                 'type': 'comparison',
                 'id': reverse_id,
-                'front': f"Compare: {col2} vs {col1} ({title})",
+                'front': f"Compare: {_title(col2)} vs {_title(col1)} ({_title(title)})",
                 'back': reverse_body,
                 'los_id': los_id.strip() if los_id else None,
                 'source': source_file,
@@ -3092,7 +3157,7 @@ def extract_comparisoncards3(content: str, source_file: str, volume: str, chapte
         cards.append({
             'type': 'comparison3',
             'id': card_id,
-            'front': f"Compare: {title}",
+            'front': f"Compare: {_title(title)}",
             'back': body,
             'los_id': los_id.strip() if los_id else None,
             'source': source_file,
@@ -3130,7 +3195,7 @@ def extract_starstories(content: str, source_file: str, volume: str, chapter: st
         cards.append({
             'type': 'starstory',
             'id': card_id,
-            'front': f"STAR Story: {title}",
+            'front': f"STAR Story: {_title(title)}",
             'back': keep_full(body, 800, card_id, 'back'),
             'source': source_file,
             'tags': ['type:starstory', 'type:behavioral', 'framework:star']
@@ -3167,7 +3232,7 @@ def extract_paradoxes(content: str, source_file: str, volume: str, chapter: str,
         cards.append({
             'type': 'paradox',
             'id': card_id,
-            'front': f"Paradox: {title}",
+            'front': f"Paradox: {_title(title)}",
             'back': keep_full(body, 600, card_id, 'back'),
             'source': source_file,
             'tags': ['type:paradox', 'type:tension', 'product:tradeoff']
@@ -3269,6 +3334,9 @@ def _extract_balanced_braces(text: str, open_idx: int) -> tuple[int, int] | None
     start = i
     while i < len(text):
         ch = text[i]
+        if ch == '\\':       # ``\{`` is a character, not a group; in ``\\{`` the group is real
+            i += 2
+            continue
         if ch == '{':
             depth += 1
         elif ch == '}':
@@ -3355,7 +3423,8 @@ def _parse_item_list(body: str) -> tuple[list[str], list[str | None]]:
 # The right-aligned LOS tag that ends a checkpoint question: ``\hfill\textit{(TA-1.1, TA-1.2)}``.
 # Any right-aligned italic note that names a LOS is the tag, whatever else it holds:
 # "(LOS TA-1.1)", "(TA-1.1, 1.2)", "(TA-1.1--TA-1.3)". The LOS id is read from the same note.
-_CHECKPOINT_LOS_TAG_RE = re.compile(r'\s*\\hfill\s*\\textit\{[^{}]*?[A-Z0-9]+-\d[\d.]*[^{}]*\}')
+_CHECKPOINT_LOS_TAG_RE = re.compile(r'\s*\\hfill\s*\\textit\{\s*(?:\((?:[^{}]*?\s)??[A-Z][A-Z0-9]*-\d[\d.]*[^{}]*\)'
+                                    r'|(?:LOS[\s:]*)?[A-Z][A-Z0-9]*-\d+\.\d[^{}]*)\s*\}')
 
 
 def extract_checkpoints(content: str, source_file: str, volume: str, chapter: str, seen_ids: set) -> list[dict[str, Any]]:
@@ -3641,7 +3710,7 @@ def _term_key(front: str) -> str:
     """
     # A front may be raw LaTeX ("95\% CI") or cleaned text ("95% CI"); a bare % is not a comment here.
     raw = re.sub(r'(?<!\\)%', r'\\%', re.sub(r'^Define:\s*', '', front))
-    parts = re.split(r'(\$[^$]*\$)', clean_latex(raw))
+    parts = re.split(r'(\$[^$]*\$|\\\(.*?\\\))', clean_latex(raw))
     prose = lambda text: re.sub(r'[\s\-\u2010-\u2015_]+', ' ', re.sub(r'["\'“”‘’`*]', '', text.lower()))
     return ' '.join(''.join(part if i % 2 else prose(part) for i, part in enumerate(parts)).split()).strip(' .')
 
@@ -3722,10 +3791,9 @@ def process_file(filepath: Path, seen_ids: set) -> dict[str, Any]:
     # Strip LaTeX comments before regex extraction so that scaffold-template
     # examples (e.g. ``% \term[DFS-G]{Term Name}{Definition}``) inside
     # ``C_glossary.tex`` placeholders are not extracted as real cards.
-    # Protect escaped ``\%`` first so percentages survive intact.
-    content = content.replace(r'\%', '\x00PERCENT\x00')
-    content = re.sub(r'(?m)^\s*%.*$', '', content)
-    content = content.replace('\x00PERCENT\x00', r'\%')
+    # A listing keeps its lines (``%matplotlib inline``), and an inline comment goes too:
+    # ``% \begin{solution}`` at the end of a line is no solution.
+    content = _strip_comments(content)
 
     # Extract volume and chapter from filepath
     volume, chapter = extract_volume_chapter(filepath)
