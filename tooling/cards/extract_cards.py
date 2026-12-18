@@ -2422,19 +2422,36 @@ def extract_drills(content: str, source_file: str, volume: str, chapter: str, se
         los_id = match.group(1)  # Optional LOS-ID
         body = match.group(2).strip()
 
-        # Extract drillprompt
-        prompt_match = re.search(r'\\drillprompt\{((?:[^{}]|\{[^{}]*\})*)\}', body, re.DOTALL)
-        if not prompt_match:
+        # Extract drillprompt / drillanswer / technique.
+        #
+        # These three were depth-limited regexes: the prompt allowed ONE level of
+        # brace nesting, the other two allowed two levels but only one nested group
+        # per level. Real drill answers exceed that routinely -- an answer holding
+        # ``$\sqrt{(1-\bar{\alpha}_t)/\bar{\alpha}_t}$`` has two second-level groups
+        # inside one first-level group, which no alternative in that pattern can
+        # match. The regex then failed, ``answer`` fell back to ``""``, and the card
+        # shipped with an EMPTY BACK -- silently, since a drill with no answer raises
+        # no ID collision and no LaTeX error. Found 2026-12-17 by audit_back_content's
+        # C1 rule on a diffusion chapter, where the one affected card was the only
+        # empty back in 796. Use the balanced-brace scanner, as the \term and
+        # \keyconcept extractors already do for the same reason.
+        def _macro_arg(macro: str) -> str | None:
+            m = re.search(r'\\' + macro + r'\s*\{', body)
+            if not m:
+                return None
+            span = _extract_balanced_braces(body, m.end() - 1)
+            return body[span[0]:span[1]] if span else None
+
+        prompt_raw = _macro_arg('drillprompt')
+        if prompt_raw is None:
             continue
-        prompt = clean_latex(prompt_match.group(1).strip())
+        prompt = clean_latex(prompt_raw.strip())
 
-        # Extract drillanswer
-        answer_match = re.search(r'\\drillanswer\{((?:[^{}]|\{[^{}]*\}|\{[^{}]*\{[^{}]*\}[^{}]*\})*)\}', body, re.DOTALL)
-        answer = clean_latex(answer_match.group(1).strip()) if answer_match else ""
+        answer_raw = _macro_arg('drillanswer')
+        answer = clean_latex(answer_raw.strip()) if answer_raw is not None else ""
 
-        # Extract technique (optional)
-        technique_match = re.search(r'\\technique\{((?:[^{}]|\{[^{}]*\}|\{[^{}]*\{[^{}]*\}[^{}]*\})*)\}', body, re.DOTALL)
-        technique = clean_latex(technique_match.group(1).strip()) if technique_match else ""
+        technique_raw = _macro_arg('technique')
+        technique = clean_latex(technique_raw.strip()) if technique_raw is not None else ""
 
         # Build back text
         back_parts = []
