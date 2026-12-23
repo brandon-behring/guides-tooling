@@ -948,6 +948,18 @@ _TEXT_SYMBOLS = {
     'textless': '<', 'textgreater': '>', 'textasciitilde': '\x01TILDE\x02', 'textasciicircum': '^', 'texttimes': '×',
     'textdegree': '°', 'textbar': '|', 'textquotesingle': "'", 'textunderscore': '\x01USCORE\x02', 'textbullet': '•',
     'textbackslash': '\x01BACKSLASH\x02', 'textdollar': '\x01DOLLAR\x02',
+    # Units and Greek. Without these the generic command-stripper below deletes
+    # the macro and leaves the number, so a card read "a pose within 2 of the
+    # crystallographic pose" and - the dangerous one - "a 10 M cutoff" for
+    # ``10\,\textmu M``, wrong by a factor of a million rather than merely
+    # incomplete. Any guide that writes a unit as a macro was affected.
+    'AA': 'Å', 'aa': 'å', 'angstrom': 'Å', 'micro': 'µ', 'textmu': 'µ',
+    'textpm': '±', 'textminus': '−', 'textcelsius': '°C', 'textohm': 'Ω',
+    'textperthousand': '‰', 'textalpha': 'α', 'textbeta': 'β',
+    'textgamma': 'γ', 'textdelta': 'δ', 'textepsilon': 'ε', 'texttheta': 'θ',
+    'textlambda': 'λ', 'textpi': 'π', 'textsigma': 'σ', 'texttau': 'τ',
+    'textphi': 'φ', 'textchi': 'χ', 'textomega': 'ω', 'textDelta': 'Δ',
+    'textSigma': 'Σ', 'textOmega': 'Ω',
 }
 _TEXT_SYMBOL_RE = re.compile(r'\\(' + '|'.join(_TEXT_SYMBOLS) + r')(?![A-Za-z])(?:\{\}|[ \t]*(?:\n[ \t]*(?=\S))?)')
 # A rule is a blank to fill in, unless it spans the line (a separator) or has no width (a strut).
