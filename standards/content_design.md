@@ -195,13 +195,13 @@ Worked-Faded-Practice progression for procedural/implementation chapters:
 2. Scaffolded or partially faded example.
 3. Independent practice.
 
-The `\problem[Title][LOS][Difficulty][Scaffolding]` macro signature supports
-per-problem scaffolding override. See
+`\begin{problem}[Title][LOS][Difficulty][Scaffolding]` takes a scaffolding level
+per problem. See
 [`card_standards.md`](card_standards.md) for how `extract_cards.py` assigns
 scaffolding levels automatically.
 
-Put the solution in a `solution` block right after `\end{problem}`. A problem
-without one makes no card.
+Put the solution in a `solution` block right after `\end{problem}` (inside the
+problem works too). A problem without one makes no card.
 
 Long solutions should be split rather than creating compound cards — see
 splitting policy in [`card_standards.md`](card_standards.md).

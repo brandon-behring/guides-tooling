@@ -50,7 +50,7 @@ learning-outcomes block must follow immediately.
 
 ## Margins (convenience macros)
 
-All expand to `\marginnote[<Category>]{<text>}`. Never use raw `\marginnote[...]{...}`.
+Never use raw `\marginnote[...]{...}`; use these six.
 
 | Macro | Category | Purpose |
 |-------|----------|---------|

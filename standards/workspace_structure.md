@@ -1,7 +1,7 @@
 # Workspace Structure
 
-Required skeleton for every course-learning guide. The fleet is all-Manning;
-guides nest under topic folders (`<topic>/<slug>/`). Per-guide deviations are
+Required skeleton for every course-learning guide. Guides nest
+under topic folders (`<topic>/<slug>/`). Per-guide deviations are
 documented generically in the guide's own `CLAUDE.md` and `source_manifest.md`,
 not via per-family overlays.
 
@@ -29,7 +29,7 @@ not via per-family overlays.
 │   ├── source_manifest.md               # Provenance manifest (Silver gate; every guide has one)
 │   ├── interview_connections.md         # High-level interview mapping
 │   └── gold_audit_*.md                  # G5 source-fidelity doc (manually authored; see tier_model.md §Gold G5)
-├── source/chapters/*.md                 # The book's text as extracted; editions and URLs in review/cache_manifest.yml
+├── source/chapters/*.md                 # The book's text as extracted (or another path, see below)
 ├── code/                                # Companion code, OR documented no-code status
 ├── guide_qa.yaml                        # QA config and thresholds (see audit_catalog.md)
 ├── notes/                               # Per-guide working notes (where present)
@@ -90,8 +90,7 @@ content-justified material; document the absence in the source manifest. At
   not enough.
 - Acquisition automation is a deferred follow-up; today acquisition is manual.
 
-Companion code is acquired from the upstream GitHub repo (the fleet is
-all-Manning); companion-code submodules under `<guide>/code/` are public and
+Companion code is acquired from the upstream GitHub repo; companion-code submodules under `<guide>/code/` are public and
 pinned.
 
 ## Build root
