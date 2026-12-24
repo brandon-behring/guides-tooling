@@ -522,6 +522,14 @@
   listparindent=0pt
 }
 
+% A label much wider than its box, such as \item[GAA-11.2] in the checkpoint
+% lists, stuck out to the left, through the frame of a tcolorbox. Now it pushes
+% the first line of its item to the right. Numbers, also "10.", stay in place.
+\SetLabelAlign{right}{%
+  \sbox\z@{#1}%
+  \ifdim\wd\z@>\dimexpr\labelwidth+1em\relax \unhbox\z@
+  \else \hss\llap{\unhbox\z@}\fi}
+
 % Fix for description lists with long labels (avoids negative labelwidth warning)
 \setlist[description]{style=nextline}
 
