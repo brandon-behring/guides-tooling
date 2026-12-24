@@ -949,10 +949,9 @@ _TEXT_SYMBOLS = {
     'textdegree': '°', 'textbar': '|', 'textquotesingle': "'", 'textunderscore': '\x01USCORE\x02', 'textbullet': '•',
     'textbackslash': '\x01BACKSLASH\x02', 'textdollar': '\x01DOLLAR\x02',
     # Units and Greek. Without these the generic command-stripper below deletes
-    # the macro and leaves the number, so ``5000\,\AA`` read "5000" and - the
+    # the macro and leaves the number, so ``5000\,\AA{}`` read "5000" and - the
     # dangerous one - ``10\,\textmu m`` read "10 m", wrong by a factor of a
-    # million rather than merely incomplete. Any guide that writes a unit as a
-    # macro was affected.
+    # million rather than merely incomplete.
     'AA': 'Å', 'aa': 'å', 'angstrom': 'Å', 'micro': 'µ', 'textmu': 'µ',
     'textpm': '±', 'textminus': '−', 'textcelsius': '°C', 'textohm': 'Ω',
     'textperthousand': '‰',
@@ -961,7 +960,10 @@ _TEXT_SYMBOLS = {
         'upsilon phi chi psi omega Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega'.split(),
         'αβγδεζηθικλμνξοπρστυφχψωΓΔΘΛΞΠΣΥΦΨΩ', strict=True)},
 }
-_TEXT_SYMBOL_RE = re.compile(r'\\(' + '|'.join(_TEXT_SYMBOLS) + r')(?![A-Za-z])(?:\{\}|[ \t]*(?:\n[ \t]*(?=\S))?)')
+# The backslashes before the macro are kept: in ``AB\\\\AA`` the line break ends right before the letters "AA".
+# A group after a symbol is text, not an argument: ``\\textpm{0.05}`` is ±0.05.
+_TEXT_SYMBOL_RE = re.compile(r'(?<!\\)((?:\\\\)*)\\(' + '|'.join(_TEXT_SYMBOLS) + r')(?![A-Za-z])'
+                             r'(?:\{([^{}\\]*)\}|[ \t]*(?:\n[ \t]*(?=\S))?)')
 # A rule is a blank to fill in, unless it spans the line (a separator) or has no width (a strut).
 _RULE_RE = re.compile(r'\\rule(?:\[[^\]]*\])?\{([^{}]*)\}\{[^{}]*\}')
 
@@ -1029,7 +1031,7 @@ def clean_latex(text: str) -> str:
     # LaTeX command-name tokenization swallows one space after the command,
     # so `\textbackslash n` renders as `\n` (not `\ n`). Consume the optional
     # trailing `{}` or a single whitespace char to match LaTeX's behavior.
-    text = _TEXT_SYMBOL_RE.sub(lambda m: _TEXT_SYMBOLS[m.group(1)], text)
+    text = _TEXT_SYMBOL_RE.sub(lambda m: m[1] + _TEXT_SYMBOLS[m[2]] + (m[3] or ''), text)
     text = text.replace(r'\&', '\x01AMP\x02')
     text = text.replace(r'\#', '\x01HASH\x02')
     text = text.replace(r'\_', '\x01USCORE\x02')
@@ -2401,6 +2403,30 @@ def extract_sixtysec(content: str, source_file: str, volume: str, chapter: str, 
     return cards
 
 
+_DRILL_FIELD_RE = re.compile(r'(?:\\(drillprompt|drillanswer|technique)\s*)?\{')
+_empty_drill_warnings: list[str] = []
+
+
+def _drill_fields(body: str) -> dict[str, str]:
+    r"""The arguments of \drillprompt, \drillanswer and \technique, read with the balanced-brace scanner.
+
+    Three regexes read them before. The prompt's allowed one level of braces, the other two a second level with only
+    one group in each first-level one, so ``$\sqrt{(1-\bar{\alpha}_t)/\bar{\alpha}_t}$`` did not match: a prompt like
+    that made no card, and an answer like that made a card with an empty back, without a warning.
+    A name inside another argument, a listing or a comment is not a field, and a brace in a listing opens no group.
+    """
+    # Literal text is blanked at its own length, so a position found in ``visible`` is the same one in ``body``.
+    visible = _LITERAL_RE.sub(lambda m: m[0] if re.fullmatch(r'\\[A-Za-z]', m[0]) else ' ' * len(m[0]), body)
+    fields: dict[str, str] = {}
+    pos = 0
+    while m := _DRILL_FIELD_RE.search(visible, pos):
+        span = _extract_balanced_braces(visible, m.end() - 1)
+        pos = span[1] + 1 if span else m.end()
+        if span and m[1]:
+            fields.setdefault(m[1], body[span[0]:span[1]])
+    return fields
+
+
 def extract_drills(content: str, source_file: str, volume: str, chapter: str, seen_ids: set) -> list[dict[str, Any]]:
     r"""Extract drill cards from speed-drill chapters.
 
@@ -2422,36 +2448,13 @@ def extract_drills(content: str, source_file: str, volume: str, chapter: str, se
         los_id = match.group(1)  # Optional LOS-ID
         body = match.group(2).strip()
 
-        # Extract drillprompt / drillanswer / technique.
-        #
-        # These three were depth-limited regexes: the prompt allowed ONE level of
-        # brace nesting, the other two allowed two levels but only one nested group
-        # per level. Real drill answers exceed that routinely -- an answer holding
-        # ``$\sqrt{(1-\bar{\alpha}_t)/\bar{\alpha}_t}$`` has two second-level groups
-        # inside one first-level group, which no alternative in that pattern can
-        # match. The regex then failed, ``answer`` fell back to ``""``, and the card
-        # shipped with an EMPTY BACK -- silently, since a drill with no answer raises
-        # no ID collision and no LaTeX error. Found 2026-12-17 by audit_back_content's
-        # C1 rule on a diffusion chapter, where the one affected card was the only
-        # empty back in 796. Use the balanced-brace scanner, as the \term and
-        # \keyconcept extractors already do for the same reason.
-        def _macro_arg(macro: str) -> str | None:
-            m = re.search(r'\\' + macro + r'\s*\{', body)
-            if not m:
-                return None
-            span = _extract_balanced_braces(body, m.end() - 1)
-            return body[span[0]:span[1]] if span else None
-
-        prompt_raw = _macro_arg('drillprompt')
-        if prompt_raw is None:
+        fields = _drill_fields(body)
+        if 'drillprompt' not in fields:
             continue
-        prompt = clean_latex(prompt_raw.strip())
-
-        answer_raw = _macro_arg('drillanswer')
-        answer = clean_latex(answer_raw.strip()) if answer_raw is not None else ""
-
-        technique_raw = _macro_arg('technique')
-        technique = clean_latex(technique_raw.strip()) if technique_raw is not None else ""
+        prompt, answer, technique = (clean_latex(fields.get(name, '').strip())
+                                     for name in ('drillprompt', 'drillanswer', 'technique'))
+        if not answer:
+            _empty_drill_warnings.append(f"{source_file}: {prompt[:70]}")
 
         # Build back text
         back_parts = []
@@ -4152,6 +4155,11 @@ def main():
         has_warnings = True
         print(f"\n⚠️  Problems with no solution of their own, no card made ({len(_missing_solution_warnings)}):", file=sys.stderr)
         for where in _missing_solution_warnings:
+            print(f"  - {where}", file=sys.stderr)
+    if _empty_drill_warnings:
+        has_warnings = True
+        print(f"\n⚠️  Drills with no answer, card made with an empty answer ({len(_empty_drill_warnings)}):", file=sys.stderr)
+        for where in _empty_drill_warnings:
             print(f"  - {where}", file=sys.stderr)
     if _id_collision_warnings:
         has_warnings = True

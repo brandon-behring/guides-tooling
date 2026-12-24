@@ -20,7 +20,7 @@ def _clean_state(monkeypatch):
     for name in ("_id_prefix", "_id_scope", "_legacy_prefix"):
         monkeypatch.setattr(ec, name, None)
     for held in (ec._legacy_seen, ec._legacy_ids, ec._id_collision_warnings, ec._long_field_warnings,
-                 ec._generic_front_warnings):
+                 ec._generic_front_warnings, ec._empty_drill_warnings):
         held.clear()
 
 
@@ -442,23 +442,51 @@ def test_text_symbols_by_name():
     (r'40\,\textcelsius, 5\,\textperthousand', '40 °C, 5 ‰'),
     (r'the \textalpha-level, \textrho{} and \textpsi', 'the α-level, ρ and ψ'),
     (r'\textGamma{} is not \textgamma', 'Γ is not γ'),
+    # a group after a symbol is the text next to it, not its argument
+    (r'within \textpm{0.05}\% of 10\,\textmu{l} or 5\,\textmu{m}', 'within ±0.05% of 10 µl or 5 µm'),
+    # a line break before the letters of a symbol's name is still a line break
+    (r'rated AAA\\AA\\A', 'rated AAA AA A'),
+    (r'$\begin{matrix}AB\\AA\\aa\end{matrix}$', r'$\begin{matrix}AB\\AA\\aa\end{matrix}$'),
+    (r'one row\\\AA{} next', 'one row Å next'),
 ])
 def test_units_and_greek_survive(src, expected):
     assert clean_latex(src) == expected
 
 
-def test_a_drill_answer_with_nested_math_is_not_dropped(tmp_path):
+def _drills(tmp_path, *lines):
     f = tmp_path / '01_m1_x.tex'
-    f.write_text(
-        r"\begin{drill}[X-1.1]" "\n"
-        r"\drillprompt{Scale of $\sqrt{\frac{a_{i}}{b_{j}}}$?}" "\n"
-        r"\drillanswer{It is $\sqrt{(1-\bar{\alpha}_t)/\bar{\alpha}_t}$.}" "\n"
-        r"\technique{Write $\mathbf{x}_{t}$ as $\sqrt{\bar{\alpha}_{t}}\,\mathbf{x}_{0}$ plus noise.}" "\n"
-        r"\end{drill}" "\n")
-    (card,) = [c for c in ec.process_file(f, set())['cards'] if c['type'] == 'drill']
-    assert r'\frac{a_{i}}{b_{j}}' in card['front']
-    assert r'\sqrt{(1-\bar{\alpha}_t)/\bar{\alpha}_t}' in card['back']      # the back was empty
-    assert r'\sqrt{\bar{\alpha}_{t}}' in card['back']
+    f.write_text('\n'.join([r'\begin{drill}[X-1.1]', *lines, r'\end{drill}', '']))
+    return [(c['front'], c['back']) for c in ec.process_file(f, set())['cards'] if c['type'] == 'drill']
+
+
+NESTED = r'$\sqrt{(1-\bar{\alpha}_t)/\bar{\alpha}_t}$'
+
+
+@pytest.mark.parametrize('lines, front, back', [
+    # the regexes stopped at this nesting: no card for the prompt, an empty back for the answer
+    ([rf'\drillprompt{{Why {NESTED}?}}', r'\drillanswer{Scale.}'], f'Why {NESTED}?', '**Answer:**\nScale.'),
+    ([r'\drillprompt{Q?}', rf'\drillanswer{{It is {NESTED}.}}'], 'Q?', f'**Answer:**\nIt is {NESTED}.'),
+    ([r'\drillprompt{Q?}', r'\drillanswer{A.}', rf'\technique{{Write {NESTED}.}}'], 'Q?',
+     f'**Answer:**\nA.\n\n---\n\n**Technique:**\nWrite {NESTED}.'),
+    # the name of a field in a comment, a listing, a group or another field is not that field
+    ([r'\drillprompt{Q?}', r'% \drillanswer{old draft', r'\drillanswer{4}'], 'Q?', '**Answer:**\n4'),
+    ([r'\drillprompt{Q?}', r'\verb|\drillanswer{|', r'\drillanswer{4}'], 'Q?', '**Answer:**\n4'),
+    ([r'\drillprompt{Q?}', r'\begin{verbatim}', r'\drillanswer{', r'\end{verbatim}', r'\drillanswer{4}'], 'Q?',
+     '**Answer:**\n4'),
+    ([r'\drillprompt{Q?}', r'\newcommand{\unused}{\drillanswer {5}}', r'\drillanswer {4}'], 'Q?', '**Answer:**\n4'),
+    ([r'\drillprompt{May \verb|\drillanswer {x}| hold a space?}', r'\drillanswer{Yes.}'],
+     r'May `\drillanswer {x}` hold a space?', '**Answer:**\nYes.'),
+    # a brace in a listing opens no group
+    ([r'\drillprompt{Q?}', r'\drillanswer{Use \verb|{\}| here.}'], 'Q?', r'**Answer:**' '\n' r'Use `{\}` here.'),
+])
+def test_the_fields_of_a_drill(tmp_path, lines, front, back):
+    assert _drills(tmp_path, *lines) == [(front, back)]
+    assert ec._empty_drill_warnings == []
+
+
+def test_a_drill_without_an_answer_is_reported(tmp_path):
+    assert _drills(tmp_path, r'\drillprompt{Name it.}', r'\technique{Think.}') == [('Name it.', '---\n\n**Technique:**\nThink.')]
+    assert ec._empty_drill_warnings == ['vol0/01_m1_x.tex: Name it.']
 
 
 def test_a_macro_before_a_command_or_a_formula_still_ends_there():
