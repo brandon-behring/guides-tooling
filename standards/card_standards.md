@@ -22,6 +22,9 @@ parameter linking the card to a learning outcome.
 | `drill` | `\begin{drill}[LOS]...\end{drill}` | optional | Quick calculation practice |
 | `interview` / `interviewcontext` | `\begin{interviewcontext}[Title][LOS]...` | optional | Interview-focused contexts; the title becomes the front (a question is used as is, any other title is framed as one) |
 
+"Optional" means that the macro works without an objective. Which cards need one
+for the audit is under [LOS traceability](#los-traceability).
+
 ### Specialized (used where pedagogically appropriate)
 
 | Type | Extracted from | Purpose |
@@ -176,11 +179,16 @@ back: |
 
   **Questions:**
 
-  **Q1:** [First question]
+  **Question 1:** [First question]
 
-  **Q2:** [Second question]
+  **Question 2:** [Second question]
 
-  **Q3:** [Third question]
+  **Question 3:** [Third question]
+
+  ---
+
+  **Answer Rubric:**
+  [The `solution` block that follows the vignette. Without one, the card has no answers]
 ```
 
 **`formula`**
@@ -339,8 +347,8 @@ Assigned automatically by `tooling.cards.extract_cards` based on card type:
 | `drill` | `none` |
 | others | `none` |
 
-Override via the `\problem[Title][LOS][Difficulty][Scaffolding]` optional
-parameter (and similar for other scaffolded types).
+Override it with the last argument of
+`\begin{problem}[Title][LOS][Difficulty][Scaffolding]`.
 
 ## LOS traceability
 

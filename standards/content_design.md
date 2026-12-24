@@ -31,21 +31,20 @@ Wozniak (atomicity / spaced repetition), and Matuschak (evergreen notes).
 
 ### The 6 categories (convenience macros)
 
-Always use the convenience macro. Never write raw `\marginnote[Category]{text}`
-in authored chapters.
+Always use the convenience macro. Never write raw `\marginnote`,
+`\marginwarning` or `\margintip` in authored chapters.
 
 | Macro | Expands to | Purpose | Good example |
 |-------|-----------|---------|--------------|
 | `\interviewmargin{text}` | `\marginnote[Interview]{text}` | What interviewers look for | "Google asks sample size as a warm-up; target 2 min" |
 | `\patternmargin{text}` | `\marginnote[Pattern]{text}` | Framework or mnemonic | "SRM debug order: (1) assignment bug, (2) bot filtering, (3) differential attrition, (4) data pipeline. 80% are #1 or #4." |
 | `\formulamargin{text}` | `\marginnote[Formula]{text}` | Quick-reference instantiated formula | "n = 16 sigma^2 / MDE^2 per arm (80% power, alpha=0.05)" |
-| `\warningmargin{text}` | `\marginnote[Warning]{text}` | Common mistake + direction | "Spillover: Viral -> underestimate. Competition -> overestimate." |
+| `\warningmargin{text}` | `\marginwarning[Warning]{text}` | Common mistake + direction | "Spillover: Viral -> underestimate. Competition -> overestimate." |
 | `\practicemargin{text}` | `\marginnote[Practice]{text}` | Time target + performance constraint | "Target: 15 min. Bootstrap = Swiss Army knife — CI for ANY statistic." |
 | `\crossrefmargin{text}` | `\marginnote[Cross-Ref]{text}` | Pointer to another guide | "Theory: CI Python Ch 8 (CUPED variance reduction proof)" |
 
-**Note on `\warningmargin`**: this expands to `\marginnote[Warning]{text}` (not
-`\marginwarning[Warning]{text}` — that was a typo in the old
-`content-quality.md`, corrected 2026-04-19).
+**Note on `\warningmargin`**: this one expands to `\marginwarning[Warning]{text}`, a
+rose box; the other five expand to `\marginnote`, a blue one.
 
 Canonical macro source: per-guide `guide/notebook-extensions.sty`.
 Machine-readable mirror: `tooling/config/canonical_values.yaml`
@@ -196,13 +195,14 @@ Worked-Faded-Practice progression for procedural/implementation chapters:
 2. Scaffolded or partially faded example.
 3. Independent practice.
 
-The `\problem[Title][LOS][Difficulty][Scaffolding]` macro signature supports
-per-problem scaffolding override. See
+`\begin{problem}[Title][LOS][Difficulty][Scaffolding]` takes a scaffolding level
+per problem. See
 [`card_standards.md`](card_standards.md) for how `extract_cards.py` assigns
 scaffolding levels automatically.
 
-Solutions must live **outside** the `\end{problem}` block and within 5000
-characters for the extractor to pair them correctly.
+Put the solution in `\begin{solution}...\end{solution}` right after
+`\end{problem}` (inside the problem works too). A problem without this block makes
+no card; bold paragraphs alone don't count.
 
 Long solutions should be split rather than creating compound cards — see
 splitting policy in [`card_standards.md`](card_standards.md).
@@ -215,6 +215,8 @@ Test judgment across multiple skills. Structure:
   that disagree).
 - **Data table** (CFA-style) — concrete numbers.
 - **3-5 follow-up questions** that build on each other.
+- **Answers** in a `solution` block right after `\end{vignette}`. Without it the card
+  has questions only.
 
 Vignettes scale better than problems for senior-level judgment questions.
 Target: 3+ per guide where scenario design applies.
