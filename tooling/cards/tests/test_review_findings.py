@@ -436,6 +436,31 @@ def test_text_symbols_by_name():
         assert clean_latex(rf'a\{name}{{}}b') == f'a{char}b', name
 
 
+@pytest.mark.parametrize('src, expected', [
+    (r'a line at 5000\,\AA{} wide', 'a line at 5000 Å wide'),
+    (r'a 10\,\textmu m wire', 'a 10 µm wire'),           # read "a 10 m wire"
+    (r'40\,\textcelsius, 5\,\textperthousand', '40 °C, 5 ‰'),
+    (r'the \textalpha-level, \textrho{} and \textpsi', 'the α-level, ρ and ψ'),
+    (r'\textGamma{} is not \textgamma', 'Γ is not γ'),
+])
+def test_units_and_greek_survive(src, expected):
+    assert clean_latex(src) == expected
+
+
+def test_a_drill_answer_with_nested_math_is_not_dropped(tmp_path):
+    f = tmp_path / '01_m1_x.tex'
+    f.write_text(
+        r"\begin{drill}[X-1.1]" "\n"
+        r"\drillprompt{Scale of $\sqrt{\frac{a_{i}}{b_{j}}}$?}" "\n"
+        r"\drillanswer{It is $\sqrt{(1-\bar{\alpha}_t)/\bar{\alpha}_t}$.}" "\n"
+        r"\technique{Write $\mathbf{x}_{t}$ as $\sqrt{\bar{\alpha}_{t}}\,\mathbf{x}_{0}$ plus noise.}" "\n"
+        r"\end{drill}" "\n")
+    (card,) = [c for c in ec.process_file(f, set())['cards'] if c['type'] == 'drill']
+    assert r'\frac{a_{i}}{b_{j}}' in card['front']
+    assert r'\sqrt{(1-\bar{\alpha}_t)/\bar{\alpha}_t}' in card['back']      # the back was empty
+    assert r'\sqrt{\bar{\alpha}_{t}}' in card['back']
+
+
 def test_a_macro_before_a_command_or_a_formula_still_ends_there():
     assert clean_latex(r'\foo\textbf{How} it works') == 'How it works'
     assert clean_latex(r'\foo$x$ it works') == '$x$ it works'
