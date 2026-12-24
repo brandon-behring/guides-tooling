@@ -961,10 +961,17 @@ _TEXT_SYMBOLS = {
         'Omikron Pi Rho Sigma Tau Upsilon Phi Chi Psi Omega'.split(),
         'αβγδεζηθικλμνξοπρσςτυφχψωΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ', strict=True)},
 }
-# The backslashes before the macro are kept: in ``AB\\\\AA`` the line break ends right before the letters "AA".
-# A group after a symbol is text, not an argument: ``\\textpm{0.05}`` is ±0.05.
+# The backslashes before the macro are kept: in ``AB\\AA`` the line break ends right before the letters "AA".
 _TEXT_SYMBOL_RE = re.compile(r'(?<!\\)((?:\\\\)*)\\(' + '|'.join(_TEXT_SYMBOLS) + r')(?![A-Za-z])'
-                             r'(?:\{([^{}\\]*)\}|[ \t]*(?:\n[ \t]*(?=\S))?)')
+                             r'(?:\{\}|[ \t]*(?:\n[ \t]*)?(\{)|[ \t]*(?:\n[ \t]*(?=\S))?)')
+
+
+def _text_symbol(m: re.Match) -> str:
+    r"""A symbol takes no argument, so a group after it is text: ``\textpm{0.05}`` is ±0.05. As the argument of
+    ``\text`` the later passes unwrap it; a bare ``{0.05}`` they would delete as a column specification."""
+    return m[1] + _TEXT_SYMBOLS[m[2]] + (r'\text{' if m[3] else '')
+
+
 # A rule is a blank to fill in, unless it spans the line (a separator) or has no width (a strut).
 _RULE_RE = re.compile(r'\\rule(?:\[[^\]]*\])?\{([^{}]*)\}\{[^{}]*\}')
 
@@ -1032,7 +1039,7 @@ def clean_latex(text: str) -> str:
     # LaTeX command-name tokenization swallows one space after the command,
     # so `\textbackslash n` renders as `\n` (not `\ n`). Consume the optional
     # trailing `{}` or a single whitespace char to match LaTeX's behavior.
-    text = _TEXT_SYMBOL_RE.sub(lambda m: m[1] + _TEXT_SYMBOLS[m[2]] + (m[3] or ''), text)
+    text = _TEXT_SYMBOL_RE.sub(_text_symbol, text)
     text = text.replace(r'\&', '\x01AMP\x02')
     text = text.replace(r'\#', '\x01HASH\x02')
     text = text.replace(r'\_', '\x01USCORE\x02')
@@ -2404,7 +2411,7 @@ def extract_sixtysec(content: str, source_file: str, volume: str, chapter: str, 
     return cards
 
 
-_DRILL_FIELD_RE = re.compile(r'(?:\\(drillprompt|drillanswer|technique)\s*)?\{')
+_COMMAND_WITH_ARG_RE = re.compile(r'\\([A-Za-z]+)\*?\s*(?:\[[^\[\]]*\]\s*)*(?=\{)')
 _empty_drill_warnings: list[str] = []
 
 
@@ -2414,17 +2421,19 @@ def _drill_fields(body: str) -> dict[str, str]:
     Three regexes read them before. The prompt's allowed one level of braces, the other two a second level with only
     one group in each first-level one, so ``$\sqrt{(1-\bar{\alpha}_t)/\bar{\alpha}_t}$`` did not match: a prompt like
     that made no card, and an answer like that made a card with an empty back, without a warning.
-    A name inside another argument, a listing or a comment is not a field, and a brace in a listing opens no group.
+    A name inside the argument of another command, a listing or a comment is not a field, and a brace in a listing
+    opens no group.
     """
     # Literal text is blanked at its own length, so a position found in ``visible`` is the same one in ``body``.
     visible = _LITERAL_RE.sub(lambda m: m[0] if re.fullmatch(r'\\[A-Za-z]', m[0]) else ' ' * len(m[0]), body)
     fields: dict[str, str] = {}
     pos = 0
-    while m := _DRILL_FIELD_RE.search(visible, pos):
-        span = _extract_balanced_braces(visible, m.end() - 1)
-        pos = span[1] + 1 if span else m.end()
-        if span and m[1]:
-            fields.setdefault(m[1], body[span[0]:span[1]])
+    while m := _COMMAND_WITH_ARG_RE.search(visible, pos):
+        pos = m.end()
+        while span := _extract_balanced_braces(visible, pos):       # every argument: ``\newcommand{\x}{..}`` has two
+            if m[1] in ('drillprompt', 'drillanswer', 'technique'):
+                fields.setdefault(m[1], body[span[0]:span[1]])
+            pos = span[1] + 1
     return fields
 
 
@@ -2451,11 +2460,12 @@ def extract_drills(content: str, source_file: str, volume: str, chapter: str, se
 
         fields = _drill_fields(body)
         if 'drillprompt' not in fields:
+            _empty_drill_warnings.append(f"{source_file}: no prompt, no card made: {' '.join(body.split())[:70]}")
             continue
         prompt, answer, technique = (clean_latex(fields.get(name, '').strip())
                                      for name in ('drillprompt', 'drillanswer', 'technique'))
         if not answer:
-            _empty_drill_warnings.append(f"{source_file}: {prompt[:70]}")
+            _empty_drill_warnings.append(f"{source_file}: no answer: {prompt[:70]}")
 
         # Build back text
         back_parts = []
@@ -4159,7 +4169,7 @@ def main():
             print(f"  - {where}", file=sys.stderr)
     if _empty_drill_warnings:
         has_warnings = True
-        print(f"\n⚠️  Drills with no answer, card made with an empty answer ({len(_empty_drill_warnings)}):", file=sys.stderr)
+        print(f"\n⚠️  Drills with a part missing ({len(_empty_drill_warnings)}):", file=sys.stderr)
         for where in _empty_drill_warnings:
             print(f"  - {where}", file=sys.stderr)
     if _id_collision_warnings:

@@ -445,6 +445,7 @@ def test_text_symbols_by_name():
     (r'\textGamma{} is not \textgamma', 'Γ is not γ'),
     # a group after a symbol is the text next to it, not its argument
     (r'within \textpm{0.05}\% of 10\,\textmu{l} or 5\,\textmu{m}', 'within ±0.05% of 10 µl or 5 µm'),
+    (r'within \textpm{\textbf{0.05}}\%', 'within ±0.05%'),
     # a line break before the letters of a symbol's name is still a line break
     (r'rated AAA\\AA\\A', 'rated AAA AA A'),
     (r'$\begin{matrix}AB\\AA\\aa\end{matrix}$', r'$\begin{matrix}AB\\AA\\aa\end{matrix}$'),
@@ -455,13 +456,13 @@ def test_units_and_greek_survive(src, expected):
 
 
 def test_each_greek_macro_gives_its_own_letter():
+    names = ('alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mugreek nu xi omikron pi rho sigma varsigma '
+             'tau upsilon phi chi psi omega Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa Lambda Mu Nu Xi '
+             'Omikron Pi Rho Sigma Tau Upsilon Phi Chi Psi Omega').split()      # as textgreek.sty declares them
     spelled = {'mugreek': 'mu', 'omikron': 'omicron', 'lambda': 'lamda', 'varsigma': 'final sigma'}
-    greek = {name[4:]: char for name, char in ec._TEXT_SYMBOLS.items() if 'GREEK' in unicodedata.name(char[0], '') and name != 'textohm'}
-    assert len(greek) == 49
-    for name, char in greek.items():
-        case = 'CAPITAL' if name[0].isupper() else 'SMALL'
-        letter = spelled.get(name.lower(), name).upper()
-        assert char == unicodedata.lookup(f'GREEK {case} LETTER {letter}'), name
+    for name in names:
+        letter = f"GREEK {'CAPITAL' if name[0].isupper() else 'SMALL'} LETTER {spelled.get(name.lower(), name).upper()}"
+        assert clean_latex(rf'a \text{name}{{}} b') == f'a {unicodedata.lookup(letter)} b', name
 
 
 def _drills(tmp_path, *lines):
@@ -479,14 +480,16 @@ NESTED = r'$\sqrt{(1-\bar{\alpha}_t)/\bar{\alpha}_t}$'
     ([r'\drillprompt{Q?}', rf'\drillanswer{{It is {NESTED}.}}'], 'Q?', f'**Answer:**\nIt is {NESTED}.'),
     ([r'\drillprompt{Q?}', r'\drillanswer{A.}', rf'\technique{{Write {NESTED}.}}'], 'Q?',
      f'**Answer:**\nA.\n\n---\n\n**Technique:**\nWrite {NESTED}.'),
-    # the name of a field in a comment, a listing, a group or another field is not that field
-    ([r'\drillprompt{Q?}', r'% \drillanswer{old draft', r'\drillanswer{4}'], 'Q?', '**Answer:**\n4'),
-    ([r'\drillprompt{Q?}', r'\verb|\drillanswer{|', r'\drillanswer{4}'], 'Q?', '**Answer:**\n4'),
-    ([r'\drillprompt{Q?}', r'\begin{verbatim}', r'\drillanswer{', r'\end{verbatim}', r'\drillanswer{4}'], 'Q?',
+    # the name of a field in a listing, or in the argument of another command, is not that field
+    ([r'\drillprompt{Q?}', r'\verb|\drillanswer{5}|', r'\drillanswer{4}'], 'Q?', '**Answer:**\n4'),
+    ([r'\drillprompt{Q?}', r'\begin{verbatim}', r'\drillanswer{5}', r'\end{verbatim}', r'\drillanswer{4}'], 'Q?',
      '**Answer:**\n4'),
+    ([r'\drillprompt{Q?}', r'\verb|\drillanswer{|', r'\drillanswer{4}'], 'Q?', '**Answer:**\n4'),
     ([r'\drillprompt{Q?}', r'\newcommand{\unused}{\drillanswer {5}}', r'\drillanswer {4}'], 'Q?', '**Answer:**\n4'),
     ([r'\drillprompt{May \verb|\drillanswer {x}| hold a space?}', r'\drillanswer{Yes.}'],
      r'May `\drillanswer {x}` hold a space?', '**Answer:**\nYes.'),
+    # a group around the fields only sets their type
+    ([r'{\small\drillprompt{Q?}', r'\drillanswer{A.}}'], 'Q?', '**Answer:**\nA.'),
     # a brace in a listing opens no group
     ([r'\drillprompt{Q?}', r'\drillanswer{Use \verb|{\}| here.}'], 'Q?', r'**Answer:**' '\n' r'Use `{\}` here.'),
 ])
@@ -495,9 +498,19 @@ def test_the_fields_of_a_drill(tmp_path, lines, front, back):
     assert ec._empty_drill_warnings == []
 
 
-def test_a_drill_without_an_answer_is_reported(tmp_path):
-    assert _drills(tmp_path, r'\drillprompt{Name it.}', r'\technique{Think.}') == [('Name it.', '---\n\n**Technique:**\nThink.')]
-    assert ec._empty_drill_warnings == ['vol0/01_m1_x.tex: Name it.']
+def test_the_fields_of_a_drill_are_not_read_from_comments():
+    assert ec._drill_fields('\\drillprompt{Q?}\n% \\drillanswer{5}\n% {\n\\drillanswer{4}') == {'drillprompt': 'Q?', 'drillanswer': '4'}
+
+
+def test_a_drill_with_a_part_missing_is_reported(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / '01_m1_x.tex').write_text('\\begin{drill}[X-1.1]\n\\drillprompt{Name it.}\n\\end{drill}\n'
+                                          '\\begin{drill}[X-1.2]\n\\drillanswer{Lost.}\n\\end{drill}\n')
+    monkeypatch.setattr(sys, 'argv', ['extract_cards', '01_m1_x.tex', '-o', 'cards'])
+    ec.main()
+    report = capsys.readouterr().err
+    assert 'Drills with a part missing (2)' in report
+    assert 'no answer: Name it.' in report and 'no prompt, no card made: \\drillanswer{Lost.}' in report
 
 
 def test_a_macro_before_a_command_or_a_formula_still_ends_there():
