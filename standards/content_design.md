@@ -31,8 +31,8 @@ Wozniak (atomicity / spaced repetition), and Matuschak (evergreen notes).
 
 ### The 6 categories (convenience macros)
 
-Always use the convenience macro. Never write raw `\marginnote[Category]{text}`
-in authored chapters.
+Always use the convenience macro. Never write raw `\marginnote`,
+`\marginwarning` or `\margintip` in authored chapters.
 
 | Macro | Expands to | Purpose | Good example |
 |-------|-----------|---------|--------------|
@@ -200,8 +200,9 @@ per problem. See
 [`card_standards.md`](card_standards.md) for how `extract_cards.py` assigns
 scaffolding levels automatically.
 
-Put the solution in a `solution` block right after `\end{problem}` (inside the
-problem works too). A problem without one makes no card.
+Put the solution in `\begin{solution}...\end{solution}` right after
+`\end{problem}` (inside the problem works too). A problem without this block makes
+no card; bold paragraphs alone don't count.
 
 Long solutions should be split rather than creating compound cards — see
 splitting policy in [`card_standards.md`](card_standards.md).
@@ -214,6 +215,8 @@ Test judgment across multiple skills. Structure:
   that disagree).
 - **Data table** (CFA-style) — concrete numbers.
 - **3-5 follow-up questions** that build on each other.
+- **Answers** in a `solution` block right after `\end{vignette}`. Without it the card
+  has questions only.
 
 Vignettes scale better than problems for senior-level judgment questions.
 Target: 3+ per guide where scenario design applies.

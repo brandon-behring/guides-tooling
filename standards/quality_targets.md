@@ -9,7 +9,7 @@ Per-guide overrides live in `guide_qa.yaml.metrics`.
 | Dimension | Universal target | Red flag | Notes |
 |-----------|-----------------|----------|-------|
 | LOS per chapter (normal) | 6-8 | 0 or >12 | Shorter sources may calibrate down (4-6) |
-| Total LOS per guide | calibrated per guide | — | 60-90 typical book, 20-50 short course, 100-150 multi-part |
+| Total LOS per guide | calibrated per guide | — | 60-90 typical book, 20-50 short book, 100-150 multi-part |
 | Retrieval coverage | 100% of defined LOS | <90% | `audit_retrieval_coverage.py` |
 | Margin density (per chapter) | content-driven floor, not a cap (theory 8-14+, framework 14-22+, code-heavy 5-10+) | 0, or 30+ theory / 20+ code-heavy | `audit_margin_quality.py` |
 | Margin density (per section) | 2-3 typical; **no substantive section left bare** | 5+ | `audit_margin_quality.py` |

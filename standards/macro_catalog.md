@@ -50,7 +50,7 @@ learning-outcomes block must follow immediately.
 
 ## Margins (convenience macros)
 
-Never use raw `\marginnote[...]{...}`; use these six.
+Never use raw `\marginnote`, `\marginwarning` or `\margintip`; use these six.
 
 | Macro | Category | Purpose |
 |-------|----------|---------|
@@ -73,6 +73,7 @@ other five expand to `\marginnote[<Category>]{text}`, a blue one.
 | `problem` | `\begin{problem}[Title][LOS][Difficulty][Scaffolding]...\end{problem}` | `problem` |
 | `vignette` | `\begin{vignette}[Title][LOS]...\end{vignette}` | `vignette` |
 | `drill` | `\begin{drill}[LOS]...\end{drill}` | `drill` |
+| `solution` | `\begin{solution}...\end{solution}` right after a problem or vignette | the answer on that card |
 
 | Macro | Signature | Purpose |
 |-------|-----------|---------|
