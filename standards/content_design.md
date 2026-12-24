@@ -39,13 +39,12 @@ in authored chapters.
 | `\interviewmargin{text}` | `\marginnote[Interview]{text}` | What interviewers look for | "Google asks sample size as a warm-up; target 2 min" |
 | `\patternmargin{text}` | `\marginnote[Pattern]{text}` | Framework or mnemonic | "SRM debug order: (1) assignment bug, (2) bot filtering, (3) differential attrition, (4) data pipeline. 80% are #1 or #4." |
 | `\formulamargin{text}` | `\marginnote[Formula]{text}` | Quick-reference instantiated formula | "n = 16 sigma^2 / MDE^2 per arm (80% power, alpha=0.05)" |
-| `\warningmargin{text}` | `\marginnote[Warning]{text}` | Common mistake + direction | "Spillover: Viral -> underestimate. Competition -> overestimate." |
+| `\warningmargin{text}` | `\marginwarning[Warning]{text}` | Common mistake + direction | "Spillover: Viral -> underestimate. Competition -> overestimate." |
 | `\practicemargin{text}` | `\marginnote[Practice]{text}` | Time target + performance constraint | "Target: 15 min. Bootstrap = Swiss Army knife — CI for ANY statistic." |
 | `\crossrefmargin{text}` | `\marginnote[Cross-Ref]{text}` | Pointer to another guide | "Theory: CI Python Ch 8 (CUPED variance reduction proof)" |
 
-**Note on `\warningmargin`**: this expands to `\marginnote[Warning]{text}` (not
-`\marginwarning[Warning]{text}` — that was a typo in the old
-`content-quality.md`, corrected 2026-04-19).
+**Note on `\warningmargin`**: this one expands to `\marginwarning[Warning]{text}`, a
+rose box; the other five expand to `\marginnote`, a blue one.
 
 Canonical macro source: per-guide `guide/notebook-extensions.sty`.
 Machine-readable mirror: `tooling/config/canonical_values.yaml`
@@ -201,8 +200,8 @@ per-problem scaffolding override. See
 [`card_standards.md`](card_standards.md) for how `extract_cards.py` assigns
 scaffolding levels automatically.
 
-Solutions must live **outside** the `\end{problem}` block and within 5000
-characters for the extractor to pair them correctly.
+Put the solution in a `solution` block right after `\end{problem}`. A problem
+without one makes no card.
 
 Long solutions should be split rather than creating compound cards — see
 splitting policy in [`card_standards.md`](card_standards.md).

@@ -31,7 +31,7 @@ should not invent new levels — that breaks fleet audits.
 | Short course | 4-6 | calibrated down (shorter courses) |
 | Multi-part / extended | 6-8 | as-is |
 
-The fleet is all-Manning (81 guides: 45 published, 36 MEAP), but the
+Every guide follows a book, but the
 universal LOS-per-chapter band still varies by source length. Total LOS per
 guide is set in `guide_qa.yaml.metrics.los_count.target`. Common ranges:
 60-90 for a typical book; 20-50 for a short course; 100-150 for a multi-part

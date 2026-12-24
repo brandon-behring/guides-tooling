@@ -37,7 +37,7 @@ Per-guide overrides live in `guide_qa.yaml.metrics`.
 ## Per-source calibration
 
 A guide may calibrate the *thresholds* (not the *gates*) to its source shape.
-The fleet is all-Manning (81 guides: 45 published, 36 MEAP), so the variation
+Every guide follows a book, so the variation
 is driven by source length, not by a course family. For example:
 
 - **Typical book**: page count 150-200, total LOS 60-90.

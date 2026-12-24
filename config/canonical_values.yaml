@@ -45,7 +45,7 @@ bloom_levels:
     description: Walk through execution / derivation step by step
 
 margin_categories:
-  # Six convenience macros wrapping \marginnote[<Category>]{...}.
+  # Six convenience macros: five wrap \marginnote[<Category>]{...}, \warningmargin wraps \marginwarning.
   # See tooling/standards/content_design.md for craft rules.
   - key: interview
     macro: \interviewmargin
@@ -63,7 +63,7 @@ margin_categories:
     macro: \warningmargin
     category: Warning
     purpose: Common mistake plus direction
-    expansion: \marginnote[Warning]{text}    # corrects an old typo that said \marginwarning
+    expansion: \marginwarning[Warning]{text}    # rose box
   - key: practice
     macro: \practicemargin
     category: Practice

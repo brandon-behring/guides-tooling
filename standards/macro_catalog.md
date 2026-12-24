@@ -63,9 +63,8 @@ All expand to `\marginnote[<Category>]{<text>}`. Never use raw `\marginnote[...]
 
 See [`content_design.md`](content_design.md) for craft rules per category.
 
-Note: `\warningmargin` expands to `\marginnote[Warning]{text}` (the old
-`content-quality.md` had a typo that said `\marginwarning[Warning]{text}`;
-retired 2026-04-19).
+Note: `\warningmargin` expands to `\marginwarning[Warning]{text}`, a rose box. The
+other five expand to `\marginnote[<Category>]{text}`, a blue one.
 
 ## Exercises
 
