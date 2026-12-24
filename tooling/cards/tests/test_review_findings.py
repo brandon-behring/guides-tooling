@@ -6,6 +6,7 @@ import html
 import re
 import sys
 import time
+import unicodedata
 
 import pytest
 import yaml
@@ -451,6 +452,16 @@ def test_text_symbols_by_name():
 ])
 def test_units_and_greek_survive(src, expected):
     assert clean_latex(src) == expected
+
+
+def test_each_greek_macro_gives_its_own_letter():
+    spelled = {'mugreek': 'mu', 'omikron': 'omicron', 'lambda': 'lamda', 'varsigma': 'final sigma'}
+    greek = {name[4:]: char for name, char in ec._TEXT_SYMBOLS.items() if 'GREEK' in unicodedata.name(char[0], '') and name != 'textohm'}
+    assert len(greek) == 49
+    for name, char in greek.items():
+        case = 'CAPITAL' if name[0].isupper() else 'SMALL'
+        letter = spelled.get(name.lower(), name).upper()
+        assert char == unicodedata.lookup(f'GREEK {case} LETTER {letter}'), name
 
 
 def _drills(tmp_path, *lines):

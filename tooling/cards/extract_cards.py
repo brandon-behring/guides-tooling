@@ -955,10 +955,11 @@ _TEXT_SYMBOLS = {
     'AA': 'Å', 'aa': 'å', 'angstrom': 'Å', 'micro': 'µ', 'textmu': 'µ',
     'textpm': '±', 'textminus': '−', 'textcelsius': '°C', 'textohm': 'Ω',
     'textperthousand': '‰',
-    **{f'text{name}': char for name, char in zip(
-        'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mugreek nu xi omikron pi rho sigma tau '
-        'upsilon phi chi psi omega Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega'.split(),
-        'αβγδεζηθικλμνξοπρστυφχψωΓΔΘΛΞΠΣΥΦΨΩ', strict=True)},
+    **{f'text{name}': char for name, char in zip(           # every letter that textgreek.sty declares
+        'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mugreek nu xi omikron pi rho sigma varsigma '
+        'tau upsilon phi chi psi omega Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa Lambda Mu Nu Xi '
+        'Omikron Pi Rho Sigma Tau Upsilon Phi Chi Psi Omega'.split(),
+        'αβγδεζηθικλμνξοπρσςτυφχψωΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ', strict=True)},
 }
 # The backslashes before the macro are kept: in ``AB\\\\AA`` the line break ends right before the letters "AA".
 # A group after a symbol is text, not an argument: ``\\textpm{0.05}`` is ±0.05.
