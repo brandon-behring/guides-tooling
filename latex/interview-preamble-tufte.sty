@@ -311,8 +311,12 @@
 \RequirePackage{etoolbox}
 \patchcmd{\tcb@handle@nobreak}{\vspace{\tcb@h@page}}{\nobreak\vspace{\tcb@h@page}}{}{%
   \PackageWarning{interview-preamble-tufte}{tcolorbox has changed: a box after a heading may be cut off}}
-% A margin note after a heading must not allow a page break either.
-\patchcmd{\mn@vlap}{\vskip}{\if@nobreak\nobreak\fi\vskip}{}{%
+% A margin note after a heading must not allow a page break either. The last of
+% the three penalties makes TeX count the negative space before the next box
+% measures the page.
+\patchcmd{\mn@vlap}{\box\@tempboxa\vskip-\baselineskip}{%
+  \if@nobreak\nobreak\fi\box\@tempboxa\if@nobreak\nobreak\fi\vskip-\baselineskip
+  \if@nobreak\nobreak\fi}{}{%
   \PackageWarning{interview-preamble-tufte}{marginnote has changed: a heading may end a page}}
 
 % Conditional backgrounds based on print mode
