@@ -273,6 +273,193 @@
 % Save package's \marginnote before we redefine it
 \let\pkgmarginnote\marginnote
 
+% --- Margin notes that would overlap are stacked ---
+% marginnote sets every note level with its own line and never moves it. Two
+% notes on one line, or on lines closer than the first note is tall, printed on
+% top of each other and hid the earlier one, with no warning in the log.
+% The code below looks at each page just before it is shipped out. It moves a
+% note down until it clears the one above, and up again if it would run more
+% than 0.3in below the text block. A note with room stays level with its line.
+% Blocks wider than the text (fullwidth, wide tables) are walls: a note goes
+% above or below them. Only the offset inside a note's own zero-height box
+% changes, so the text can't move and the heights need no extra run. If a page
+% has no room for all its notes, the log says so. Limits: both margins of a page
+% count as one, a note inside a note moves twice, and only boxes wider than the
+% text are walls, not rules or text that was shifted into the margin.
+\newattribute\mnote@attr
+\edef\mnote@number{\the\allocationnumber}
+\newcommand*{\mnote@here}{{\setattribute\mnote@attr\@ne\vrule\@width\z@\@height\z@\@depth\z@}}
+\renewcommand*{\raggedrightmarginnote}{\raggedright\mnote@here}
+\renewcommand*{\raggedleftmarginnote}{\raggedleft\mnote@here}
+\directlua{
+  local HLIST, VLIST, RULE = node.id("hlist"), node.id("vlist"), node.id("rule")
+  local GLUE, KERN, GLYPH = node.id("glue"), node.id("kern"), node.id("glyph")
+  local near, gap = 3 * 65536   % heights within 3pt are one line
+  local notes, walls, wide
+  mnote = {}
+
+  % Share the notes out over the free stretches between the walls, then stack
+  % them in each. Sets y, the new top of a note. False if they don't all fit.
+  local function fill(notes, walls, top, bottom)
+    local free, high = {}, top
+    for _, w in ipairs(walls) do
+      local low = math.max(w.top + gap, bottom)
+      if high > low then table.insert(free, { high = high, low = low, used = -gap }) end
+      high = math.min(high, w.bottom - gap)
+    end
+    if high > bottom then table.insert(free, { high = high, low = bottom, used = -gap }) end
+    if \string#free == 0 then return false end
+    local function move(n, from, to, first)
+      if from then from.used = from.used - n.height - gap end
+      to.used = to.used + n.height + gap
+      table.insert(to, first and 1 or \string#to + 1, n)
+    end
+    local function full(f) return \string#f > 0 and f.used > f.high - f.low end
+    local i = 1
+    for _, n in ipairs(notes) do
+      while i < \string#free and n.top < free[i].low do i = i + 1 end
+      move(n, nil, free[i])
+    end
+    for i = 1, \string#free - 1 do
+      while full(free[i]) do move(table.remove(free[i]), free[i], free[i+1], true) end
+    end
+    for i = \string#free, 2, -1 do
+      while full(free[i]) do move(table.remove(free[i], 1), free[i], free[i-1]) end
+    end
+    local fits = true
+    for _, f in ipairs(free) do
+      local edge = f.high
+      for _, n in ipairs(f) do
+        n.y = full(f) and edge or math.min(n.top, edge)
+        edge = n.y - n.height - gap
+      end
+      if full(f) then
+        fits = false
+      else
+        edge = f.low
+        for i = \string#f, 1, -1 do
+          local n = f[i]
+          n.y = math.max(n.y, edge + n.height)
+          edge = n.y + gap
+        end
+      end
+    end
+    return fits
+  end
+
+  % How bad a placement is: notes on a wall or on another note, then distance.
+  local function harm(notes, walls)
+    local covered, moved = 0, 0
+    for i, n in ipairs(notes) do
+      if not n.y then return math.huge, 0 end
+      if i > 1 and n.y > notes[i-1].y - notes[i-1].height then covered = covered + 1000 end
+      for _, w in ipairs(walls) do
+        if n.y > w.bottom and n.y - n.height < w.top then covered = covered + 1 end
+      end
+      moved = moved + math.abs(n.top - n.y)
+    end
+    return covered, moved
+  end
+
+  function mnote.place(notes, walls, top, bottom)
+    for i = 2, \string#notes do   % notes of one line keep their order
+      local j = i
+      while j > 1 and notes[j].line > notes[j-1].line + near do
+        notes[j], notes[j-1] = notes[j-1], notes[j]
+        j = j - 1
+      end
+    end
+    table.sort(walls, function(a, b) return a.top > b.top end)
+    for _, n in ipairs(notes) do top = math.max(top, n.top) end
+    for _, points in ipairs{4, 1} do
+      gap = points * 65536
+      if fill(notes, walls, top, bottom) then return true end
+    end
+    if \string#walls == 0 then return false end
+    local covered, moved = harm(notes, walls)
+    for _, n in ipairs(notes) do n.first = n.y end
+    fill(notes, {}, top, bottom)
+    local covered2, moved2 = harm(notes, walls)
+    if covered < covered2 or covered == covered2 and moved < moved2 then
+      for _, n in ipairs(notes) do n.y = n.first end
+    end
+    return false
+  end
+
+  % The printed extent of a note: all that is visible in it, so no struts.
+  local function extent(inner, base)
+    local high, low
+    local function see(b, h, d)
+      high, low = math.max(high or b + h, b + h), math.min(low or b - d, b - d)
+    end
+    local y = base + inner.height
+    for n in node.traverse(inner.head) do
+      if n.id == HLIST then
+        local b = y - n.height
+        for c in node.traverse(n.head) do
+          if (c.id == HLIST or c.id == VLIST) and c.width > 0 then see(b - c.shift, c.height, c.depth)
+          elseif c.id == GLYPH or c.id == RULE and c.width > 0 then see(b, c.height, c.depth) end
+        end
+        y = b - n.depth
+      elseif n.id == VLIST or n.id == RULE then
+        local b = y - n.height
+        if n.height + n.depth > 0 then see(b, n.height, n.depth) end
+        y = b - n.depth
+      elseif n.id == GLUE then y = y - node.effective_glue(n, inner)
+      elseif n.id == KERN then y = y - n.kern end
+    end
+    return high or base, low or base
+  end
+
+  % Walk through a box with its baseline at height base. up: the box around it.
+  local function walk(box, base, up)
+    local here = { box = box, base = base, up = up }
+    local vertical = box.id == VLIST
+    local y = base + box.height
+    for n in node.traverse(box.head) do
+      if n.id == HLIST or n.id == VLIST then
+        local b = vertical and y - n.height or base - n.shift
+        walk(n, b, here)
+        local tall = n.height + n.depth
+        if n.id == HLIST and n.width > wide.width and tall > 0 and tall < wide.height then
+          table.insert(walls, { top = b + n.height, bottom = b - n.depth })
+        end
+        if vertical then y = b - n.depth end
+      elseif n.id == RULE then
+        if node.has_attribute(n, mnote.attribute, 1) then
+          local inner = here   % the box of height zero around the note's lines
+          while inner and not (inner.box.id == VLIST and inner.box.height == 0) do inner = inner.up end
+          local kern = inner and inner.up and inner.up.box.head
+          kern = kern and kern.id == KERN and kern.next
+          if kern and kern.id == KERN then
+            local high, low = extent(inner.box, inner.base)
+            table.insert(notes, { kern = kern, line = inner.up.base, top = high, height = high - low })
+          end
+        end
+        if vertical then y = y - n.height - n.depth end
+      elseif vertical and n.id == GLUE then y = y - node.effective_glue(n, box)
+      elseif vertical and n.id == KERN then y = y - n.kern end
+    end
+  end
+
+  function mnote.page(box, top, height, width, page)
+    notes, walls, wide = {}, {}, { width = width + 2 * 65536, height = height + 65536 }
+    walk(box, -box.height)
+    if \string#notes == 0 then return end
+    local fits = mnote.place(notes, walls, top, top - height - 0.3 * 72.27 * 65536)
+    for _, n in ipairs(notes) do
+      n.kern.kern = n.kern.kern + math.floor(n.top - n.y + 0.5)
+    end
+    if not fits then
+      texio.write_nl("term and log", "LaTeX Warning: Page " .. page .. " has no room for all its margin notes.")
+      texio.write_nl("term and log", "")
+    end
+  end
+}
+\directlua{mnote.attribute = \mnote@number}
+\AddToHook{shipout/before}{\directlua{mnote.page(tex.box[\number\ShipoutBox],
+  -(\number\dimexpr\topmargin+\headheight+\headsep\relax), \number\textheight, \number\textwidth, \number\c@page)}}
+
 % Basic sidenote - uses pkgmarginnote to work inside tcolorbox
 \newcommand{\sidenote}[1]{%
   \pkgmarginnote{%
@@ -348,7 +535,12 @@
   arc=0pt,
   left=0pt,
   right=0pt,
-  top=0pt,
+  % With boxsep=0pt and no padding of its own the category band was exactly as
+  % tall as its letters, and the first text line began right under it, so the
+  % title was hard to read.
+  toptitle=1.5pt,
+  bottomtitle=1.5pt,
+  top=2pt,
   bottom=0pt,
   boxsep=0pt,
   width=\marginparwidth,
