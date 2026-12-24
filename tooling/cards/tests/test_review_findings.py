@@ -484,12 +484,17 @@ NESTED = r'$\sqrt{(1-\bar{\alpha}_t)/\bar{\alpha}_t}$'
     ([r'\drillprompt{Q?}', r'\verb|\drillanswer{5}|', r'\drillanswer{4}'], 'Q?', '**Answer:**\n4'),
     ([r'\drillprompt{Q?}', r'\begin{verbatim}', r'\drillanswer{5}', r'\end{verbatim}', r'\drillanswer{4}'], 'Q?',
      '**Answer:**\n4'),
-    ([r'\drillprompt{Q?}', r'\verb|\drillanswer{|', r'\drillanswer{4}'], 'Q?', '**Answer:**\n4'),
+    ([r'\drillprompt{Q?}', r'\verb|\drillanswer{|', r'\drillanswer{4}', r'\verb|}|'], 'Q?', '**Answer:**\n4'),
     ([r'\drillprompt{Q?}', r'\newcommand{\unused}{\drillanswer {5}}', r'\drillanswer {4}'], 'Q?', '**Answer:**\n4'),
     ([r'\drillprompt{May \verb|\drillanswer {x}| hold a space?}', r'\drillanswer{Yes.}'],
      r'May `\drillanswer {x}` hold a space?', '**Answer:**\nYes.'),
-    # a group around the fields only sets their type
+    # of two answers the first counts
+    ([r'\drillprompt{Q?}', r'\drillanswer{A.}', r'\drillanswer{B.}'], 'Q?', '**Answer:**\nA.'),
+    # a group around the fields only sets their type, with or without a layout command before it
     ([r'{\small\drillprompt{Q?}', r'\drillanswer{A.}}'], 'Q?', '**Answer:**\nA.'),
+    ([r'\noindent {\small\drillprompt{Q?}', r'\drillanswer{A.}}'], 'Q?', '**Answer:**\nA.'),
+    ([r'\noindent{\small\drillprompt{Q?}', r'\drillanswer{A.}}'], 'Q?', '**Answer:**\nA.'),
+    ([r'\drillprompt{Q?}{\small\drillanswer{A.}}'], 'Q?', '**Answer:**\nA.'),
     # a brace in a listing opens no group
     ([r'\drillprompt{Q?}', r'\drillanswer{Use \verb|{\}| here.}'], 'Q?', r'**Answer:**' '\n' r'Use `{\}` here.'),
 ])

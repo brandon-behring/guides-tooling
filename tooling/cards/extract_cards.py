@@ -2411,7 +2411,8 @@ def extract_sixtysec(content: str, source_file: str, volume: str, chapter: str, 
     return cards
 
 
-_COMMAND_WITH_ARG_RE = re.compile(r'\\([A-Za-z]+)\*?\s*(?:\[[^\[\]]*\]\s*)*(?=\{)')
+_DRILL_FIELD_RE = re.compile(r'\\(drillprompt|drillanswer|technique)\s*(?=\{)')
+_DRILL_PART_RE = re.compile(_DRILL_FIELD_RE.pattern + r'|\\[A-Za-z]+\*?(?:\[[^\[\]]*\])*(?=\{)')
 _empty_drill_warnings: list[str] = []
 
 
@@ -2421,20 +2422,25 @@ def _drill_fields(body: str) -> dict[str, str]:
     Three regexes read them before. The prompt's allowed one level of braces, the other two a second level with only
     one group in each first-level one, so ``$\sqrt{(1-\bar{\alpha}_t)/\bar{\alpha}_t}$`` did not match: a prompt like
     that made no card, and an answer like that made a card with an empty back, without a warning.
-    A name inside the argument of another command, a listing or a comment is not a field, and a brace in a listing
-    opens no group.
+    A name in a listing or a comment is not a field, and one in the argument of another command counts only when the
+    drill has no such field outside it.
     """
     # Literal text is blanked at its own length, so a position found in ``visible`` is the same one in ``body``.
     visible = _LITERAL_RE.sub(lambda m: m[0] if re.fullmatch(r'\\[A-Za-z]', m[0]) else ' ' * len(m[0]), body)
-    fields: dict[str, str] = {}
-    pos = 0
-    while m := _COMMAND_WITH_ARG_RE.search(visible, pos):
-        pos = m.end()
-        while span := _extract_balanced_braces(visible, pos):       # every argument: ``\newcommand{\x}{..}`` has two
-            if m[1] in ('drillprompt', 'drillanswer', 'technique'):
-                fields.setdefault(m[1], body[span[0]:span[1]])
-            pos = span[1] + 1
-    return fields
+
+    def read(pattern: re.Pattern) -> dict[str, str]:
+        found: dict[str, str] = {}
+        pos = 0
+        while m := pattern.search(visible, pos):
+            pos = m.end()
+            while span := _extract_balanced_braces(visible, pos):
+                pos = span[1] + 1
+                if m[1]:            # a field has one argument; another command may have more: ``\newcommand{\x}{..}``
+                    found.setdefault(m[1], body[span[0]:span[1]])
+                    break
+        return found
+
+    return {**read(_DRILL_FIELD_RE), **read(_DRILL_PART_RE)}
 
 
 def extract_drills(content: str, source_file: str, volume: str, chapter: str, seen_ids: set) -> list[dict[str, Any]]:
